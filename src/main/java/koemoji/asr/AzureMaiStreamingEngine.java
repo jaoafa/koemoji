@@ -19,7 +19,7 @@ import org.slf4j.LoggerFactory;
 
 /**
  * Azure の MAI-Transcribe-2-Streaming(public preview)を、OpenAI Realtime 互換の WebSocket で使うエンジン。
- * 接続は発話をまたいで使い回し、同じ発話の次のジョブでは前回送った続きだけを送る。
+ * 発話ごとに接続を持ち、同じ発話の次のジョブでは前回送った続きだけを送る。commit 済みの接続は次の発話に使い回す。
  * 続きと見なせないとき(別のワーカーが途中のジョブを処理した場合など)は、接続を張り直して先頭から送り直す。
  * 接続はスレッドに固定されるので、このエンジンのワーカーは 1 スレッドにする。
  */
@@ -32,15 +32,20 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
   private static final long SESSION_MAX_MS = 55 * 60_000L;  // サービス側の上限は 1 時間
   private static final long CONNECT_TIMEOUT_MS = 15_000;
   private static final long FINAL_TIMEOUT_MS = 30_000;
+  private static final int MAX_ACTIVE_UTTERANCES = 4;
+  private static final int MAX_IDLE_SESSIONS = 2;
   private static final long PARTIAL_SETTLE_MS = 300;  // 固定の待ちなので、遅れて届いたイベントは次のジョブの結果になる
 
   private final URI uri;
   private final String apiKey, deployment, language;
   private final HttpClient http = HttpClient.newHttpClient();
 
-  private Session session;
-  private String utterance;     // session に未 commit の音声がある発話。null なら session はきれい
-  private long sent;
+  private final SessionBook<Session> sessions = new SessionBook<>(new SessionBook.Ops<>() {
+    @Override public Session open() throws Exception { return AzureMaiStreamingEngine.this.open(); }
+    @Override public boolean usable(Session s) { return s.alive() && s.ageMs() < SESSION_MAX_MS; }
+    @Override public void close(Session s) { s.close(); }
+  }, MAX_ACTIVE_UTTERANCES, MAX_IDLE_SESSIONS);
+  private long unnamedUtterances;
 
   public AzureMaiStreamingEngine(Config c) { this(c, System::getenv); }
 
@@ -78,34 +83,36 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
   @Override public Result recognizeFinal(String utt, float[] samples) { return run(utt, samples, true); }
 
   private Result run(String utt, float[] samples, boolean fin) {
+    // utt が null(replay など)の入力は続きではないので、毎回別の発話として扱い、終わったら捨てる
+    String key = utt != null ? utt : "unnamed-" + unnamedUtterances++;
     try {
-      return attempt(utt, samples, fin);
+      return attempt(key, samples, fin);
     } catch (Exception first) {
       log.warn("{} session failed; reconnecting and retrying once: {}", NAME, first.toString());
-      reset();
+      sessions.discard(key);
+      sessions.dropIdle();
       try {
-        return attempt(utt, samples, fin);
+        return attempt(key, samples, fin);
       } catch (Exception second) {
-        reset();
+        sessions.discard(key);
         second.addSuppressed(first);
         throw second instanceof RuntimeException r ? r : new IllegalStateException(second);
       }
+    } finally {
+      if (utt == null) sessions.discard(key);
     }
   }
 
-  private Result attempt(String utt, float[] samples, boolean fin) throws Exception {
-    // 続きと見なせるのは「きれいなセッション」か「同じ発話で、送り済みより長い入力」だけ。utt が null(replay など)は常に張り直す。
-    boolean continues = session != null && session.alive() && session.ageMs() < SESSION_MAX_MS
-        && (utterance == null || (utt != null && utt.equals(utterance) && samples.length >= sent));
-    if (!continues) { reset(); session = open(); }
-    if (utterance == null || !utterance.equals(utt)) { utterance = utt == null ? "" : utt; sent = 0; }
-    session.begin(sent == 0);
+  private Result attempt(String key, float[] samples, boolean fin) throws Exception {
+    var slot = sessions.checkout(key, samples.length);
+    Session session = slot.session;
+    session.begin(slot.sent == 0);
 
-    for (long i = sent; i < samples.length; i += CHUNK_SAMPLES) {
+    for (long i = slot.sent; i < samples.length; i += CHUNK_SAMPLES) {
       int n = (int) Math.min(CHUNK_SAMPLES, samples.length - i);
       session.send(DataObject.empty().put("type", "input_audio_buffer.append").put("audio", pcm16Base64(samples, (int) i, n)).toString());
     }
-    sent = samples.length;
+    slot.sent = samples.length;
 
     if (!fin) {
       Thread.sleep(PARTIAL_SETTLE_MS);
@@ -114,7 +121,7 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
     }
     session.send("{\"type\":\"input_audio_buffer.commit\"}");
     String text = session.awaitCompleted(FINAL_TIMEOUT_MS);
-    utterance = null; sent = 0;
+    sessions.finish(key);
     return new Result(text, 0, 0);
   }
 
@@ -139,11 +146,6 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
     return s;
   }
 
-  private void reset() {
-    if (session != null) session.close();
-    session = null; utterance = null; sent = 0;
-  }
-
   /** WAV ヘッダーなしの 16 bit little-endian PCM を base64 にする。 */
   static String pcm16Base64(float[] x, int from, int n) {
     var b = ByteBuffer.allocate(n * 2).order(ByteOrder.LITTLE_ENDIAN);
@@ -152,7 +154,7 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
   }
 
   @Override public void close() {
-    reset();
+    sessions.closeAll();
     http.close();
   }
 
@@ -203,15 +205,22 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
       switch (type) {
         case "session.created" -> created.complete(null);
         case "session.updated" -> updated.complete(null);
-        case EVENT + "delta" -> { delta.append(e.getString("delta", "")); intermediate = ""; }
-        case EVENT + "intermediate" -> intermediate = e.getString("intermediate", "");
+        case EVENT + "delta" -> { delta.append(withoutReplacementChars(e.getString("delta", ""))); intermediate = ""; }
+        case EVENT + "intermediate" -> intermediate = withoutReplacementChars(e.getString("intermediate", ""));
         case EVENT + "completed" -> {
-          completed.complete(e.getString("transcript", "").strip());
+          completed.complete(withoutReplacementChars(e.getString("transcript", "")).strip());
           delta.setLength(0); intermediate = "";
         }
         case "error", EVENT + "failed" -> fail(new IllegalStateException(describe(e)));
         default -> { }
       }
+    }
+
+    /** サービスは、まれに復号できなかった文字として U+FFFD を返す。文字起こしには出さない。 */
+    static String withoutReplacementChars(String text) {
+      if (text.indexOf('\uFFFD') < 0) return text;
+      log.warn("{} returned U+FFFD in the transcript; removing it", NAME);
+      return text.replace("\uFFFD", "");
     }
 
     /** API キーなどが載りうるイベント全体は出さず、エラーの種別とメッセージだけにする。 */

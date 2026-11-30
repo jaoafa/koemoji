@@ -51,6 +51,15 @@ class AzureMaiStreamingEngineTest {
     assertEquals("b", s.awaitCompleted(1000));
   }
 
+  @Test void replacementCharactersFromTheServiceAreRemovedFromEveryTranscriptEvent() throws Exception {
+    var s = session();
+    s.apply("{\"type\":\"conversation.item.input_audio_transcription.delta\",\"delta\":\"中学は\uFFFD弁\"}");
+    s.apply("{\"type\":\"conversation.item.input_audio_transcription.intermediate\",\"intermediate\":\"当\uFFFD制\"}");
+    assertEquals("中学は弁当制", s.text());
+    s.apply("{\"type\":\"conversation.item.input_audio_transcription.completed\",\"transcript\":\"うちの中学は\uFFFD弁当制\"}");
+    assertEquals("うちの中学は弁当制", s.awaitCompleted(1000));
+  }
+
   @Test void errorEventsFailTheSessionWithoutEchoingTheWholeEvent() {
     var s = session();
     s.apply("{\"type\":\"error\",\"error\":{\"code\":\"invalid_api_key\",\"message\":\"bad key\"},\"secret\":\"leak\"}");
