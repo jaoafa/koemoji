@@ -32,9 +32,8 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
   private static final long SESSION_MAX_MS = 55 * 60_000L;  // サービス側の上限は 1 時間
   private static final long CONNECT_TIMEOUT_MS = 15_000;
   private static final long FINAL_TIMEOUT_MS = 30_000;
-  private static final int MAX_ACTIVE_UTTERANCES = 4;
-  private static final int MAX_IDLE_SESSIONS = 2;
-  private static final long PARTIAL_SETTLE_MS = 300;  // 固定の待ちなので、遅れて届いたイベントは次のジョブの結果になる
+  private static final int MAX_ACTIVE_UTTERANCES = 8;
+  private static final int MAX_IDLE_SESSIONS = 4;
 
   private final URI uri;
   private final String apiKey, deployment, language;
@@ -115,7 +114,6 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
     slot.sent = samples.length;
 
     if (!fin) {
-      Thread.sleep(PARTIAL_SETTLE_MS);
       session.throwIfFailed();
       return new Result(session.text(), 0, 0);
     }
@@ -211,7 +209,11 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
           completed.complete(withoutReplacementChars(e.getString("transcript", "")).strip());
           delta.setLength(0); intermediate = "";
         }
-        case "error", EVENT + "failed" -> fail(new IllegalStateException(describe(e)));
+        case "error", EVENT + "failed" -> {
+          String cause = describe(e);
+          log.warn("{} session error event: {}", NAME, cause);
+          fail(new IllegalStateException(cause));
+        }
         default -> { }
       }
     }

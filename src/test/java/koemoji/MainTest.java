@@ -34,6 +34,11 @@ class MainTest {
         "MODE", "capture", "ASR_ENGINES", "sensevoice,reazon-ja", "WORKER_ENGINES", "sensevoice"))));
   }
 
+  @Test void validateRejectsAnUnknownEngineInThePartialIntervalList() throws Exception {
+    assertRejected(Map.of("ASR_PARTIAL_MS_BY_ENGINE", "nope:500"),
+        "Unknown engine: nope in ASR_PARTIAL_MS_BY_ENGINE (known: " + AsrEngine.known() + ")");
+  }
+
   @Test void validateAcceptsTheAzureEngineOnOneThreadOnly() throws Exception {
     assertDoesNotThrow(() -> Main.validate(config(Map.of("ASR_ENGINES", AzureMaiStreamingEngine.NAME))));
     assertRejected(Map.of("ASR_ENGINES", AzureMaiStreamingEngine.NAME, "WORKER_ENGINES", AzureMaiStreamingEngine.NAME + ":2"),

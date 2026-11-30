@@ -1,5 +1,7 @@
 package koemoji;
 
+import koemoji.asr.AzureMaiStreamingEngine;
+
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -23,11 +25,14 @@ public record Config(
     float normalizeTargetDbfs, float normalizeMaxGainDb, float normalizePeak,
     String decodingMethod, Map<String, String> decodingMethodByEngine, int maxActivePaths,
     boolean sensevoiceItn, float normalizeSilenceDbfs, Map<String, Float> blankPenaltyByEngine,
-    float minPeak, Map<String, Float> minAvgLogProbByEngine, int healthMaxQueueAgeSec, int queueStallWarnSec) {
+    float minPeak, Map<String, Float> minAvgLogProbByEngine, int healthMaxQueueAgeSec, int queueStallWarnSec,
+    Map<String, Integer> partialMsByEngine) {
 
   public static final String DEFAULT_MESSAGE_FORMAT = "`{user}`: `{text}`";
   public static final String GREEDY_SEARCH = "greedy_search";
   public static final String MODIFIED_BEAM_SEARCH = "modified_beam_search";
+  /** 続きの音声を送るだけで、間隔を短くしても負荷が増えないエンジン。 */
+  private static final Map<String, Integer> DEFAULT_PARTIAL_MS_BY_ENGINE = Map.of(AzureMaiStreamingEngine.NAME, 500);
 
   public static Config fromEnv() { return of(System::getenv); }
 
@@ -70,7 +75,8 @@ public record Config(
         minPeak(parseFloat("ASR_MIN_PEAK", s.apply("ASR_MIN_PEAK", "0.05"))),
         minAvgLogProbByEngine("ASR_MIN_AVG_LOG_PROB_BY_ENGINE", s.apply("ASR_MIN_AVG_LOG_PROB_BY_ENGINE", "")),
         nonNegative("HEALTH_MAX_QUEUE_AGE_SEC", i.applyAsInt("HEALTH_MAX_QUEUE_AGE_SEC", 1800)),
-        nonNegative("QUEUE_STALL_WARN_SEC", i.applyAsInt("QUEUE_STALL_WARN_SEC", 300)));
+        nonNegative("QUEUE_STALL_WARN_SEC", i.applyAsInt("QUEUE_STALL_WARN_SEC", 300)),
+        partialMsByEngine("ASR_PARTIAL_MS_BY_ENGINE", s.apply("ASR_PARTIAL_MS_BY_ENGINE", "")));
   }
 
   private static int nonNegative(String key, int v) {
@@ -141,10 +147,23 @@ public record Config(
   public boolean normalizes(String engine) { return normalizeEngines.contains(engine); }
   public String decodingMethodFor(String engine) { return decodingMethodByEngine.getOrDefault(engine, decodingMethod); }
   public float blankPenaltyFor(String engine) { return blankPenaltyByEngine.getOrDefault(engine, 0f); }
+  public int partialMsFor(String engine) { return partialMsByEngine.getOrDefault(engine, partialMs); }
   public float minAvgLogProbFor(String engine) { return minAvgLogProbByEngine.getOrDefault(engine, Float.NEGATIVE_INFINITY); }
 
   private static List<String> names(String v) {
     return Arrays.stream(v.split(",")).map(String::trim).filter(n -> !n.isEmpty()).toList();
+  }
+
+  private static Map<String, Integer> partialMsByEngine(String key, String v) {
+    var out = new LinkedHashMap<>(DEFAULT_PARTIAL_MS_BY_ENGINE);
+    out.putAll(byEngine(key, v, "ms", (entry, ms) -> {
+      int n;
+      try { n = Integer.parseInt(ms); }
+      catch (NumberFormatException ex) { throw new NumberFormatException(key + " ms must be an integer: " + entry); }
+      if (n <= 0) throw new IllegalArgumentException(key + " ms must be positive: " + entry);
+      return n;
+    }));
+    return Collections.unmodifiableMap(out);
   }
 
   private static Map<String, Integer> padByEngine(String key, String v) {

@@ -68,6 +68,7 @@ public final class Main {
     requireKnownEngines("ASR_DECODING_METHOD_BY_ENGINE", c.decodingMethodByEngine().keySet());
     requireKnownEngines("ASR_BLANK_PENALTY_BY_ENGINE", c.blankPenaltyByEngine().keySet());
     requireKnownEngines("ASR_MIN_AVG_LOG_PROB_BY_ENGINE", c.minAvgLogProbByEngine().keySet());
+    requireKnownEngines("ASR_PARTIAL_MS_BY_ENGINE", c.partialMsByEngine().keySet());
     rejectStreamingEngine("ASR_PAD_MS_BY_ENGINE", c.padMsByEngine().keySet());
     rejectStreamingEngine("ASR_NORMALIZE_ENGINES", c.normalizeEngines());
     rejectStreamingEngine("ASR_MIN_AVG_LOG_PROB_BY_ENGINE", c.minAvgLogProbByEngine().keySet());
