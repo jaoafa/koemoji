@@ -9,6 +9,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.UUID;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -47,9 +49,18 @@ public final class UserPipeline implements Closeable {
   private long utteranceStartedAtMs;
   private Path path;
   private OutputStream out;
-  private long bytes, snapBytes;
+  private long bytes;
   private int rev;
-  private long lastPartialMs, lastAudioMs;
+  private long lastAudioMs;
+  private static final class Partial {
+    long at;
+    long bytes;
+
+    Partial(long at) { this.at = at; }
+  }
+
+  /** 間隔がエンジンごとに違うので、直前の partial の登録時刻と、そのとき書き出し済みだったバイト数はエンジンごとに持つ。 */
+  private final Map<String, Partial> partials = new HashMap<>();
   private long driftMs, lastPacketMs;
   private boolean closed;
   private boolean finalizationSucceeded = true;
@@ -136,8 +147,8 @@ public final class UserPipeline implements Closeable {
     try { out = new BufferedOutputStream(new FileOutputStream(p.toFile())); }
     catch (IOException e) { log.warn("cannot create {}; dropping this utterance", p, e); return false; }
     utt = id; path = p; utteranceStartedAtMs = clock.getAsLong();
-    bytes = snapBytes = 0; rev = 0; silenceRun = 0; speechRun = 0; driftMs = 0;
-    lastPartialMs = utteranceStartedAtMs;
+    bytes = 0; rev = 0; silenceRun = 0; speechRun = 0; driftMs = 0;
+    partials.clear();
     return true;
   }
 
@@ -160,7 +171,7 @@ public final class UserPipeline implements Closeable {
     log.warn("utterance file failed; closing utterance {}", utt, e);
     try { out.close(); } catch (IOException ignored) {}
     try {
-      if (rev > 0) { bytes = snapBytes; enqueueAll(true); }
+      if (rev > 0) { bytes = flushedBytes(); enqueueAll(true); }
       else path.toFile().delete();
     } catch (RuntimeException ex) {
       log.warn("could not enqueue a final for utterance {}", utt, ex);
@@ -189,20 +200,35 @@ public final class UserPipeline implements Closeable {
   /** 設定されたエンジンごとに 1 つずつジョブを登録する(エンジン間の比較用)。リビジョンはエンジン間で共通。 */
   private void enqueueAll(boolean fin) {
     if (fin) log.info("utterance {} user {} audio_ms={} est_lost_ms={}", utt, name, bytes / 32, driftMs);
-    if (rev == 0) onUtterance.accept(utt, utteranceStartedAtMs);  // 最初のジョブを登録する直前に 1 回だけ、発話を通知する
-    rev++;
-    for (String e : c.engines()) db.enqueue(utt, rev, fin, path.toString(), bytes, e);
+    int revision = nextRevision();
+    for (String e : c.engines()) db.enqueue(utt, revision, fin, path.toString(), bytes, e);
   }
 
-  /** 定期的に呼ばれる。partial のジョブを登録し、ユーザーのパケットが途絶えたら発話を終える。 */
+  private int nextRevision() {
+    if (rev == 0) onUtterance.accept(utt, utteranceStartedAtMs);  // 最初のジョブを登録する直前に 1 回だけ、発話を通知する
+    return ++rev;
+  }
+
+  /** どれかのエンジンへ partial を登録した時点までのバイト数の最大値。そこまでは書き出し済みなので、書き込み失敗時の final はこの長さで閉じてよい。 */
+  private long flushedBytes() {
+    return partials.values().stream().mapToLong(st -> st.bytes).max().orElse(0);
+  }
+
+  /** 定期的に呼ばれる。エンジンごとの間隔で partial のジョブを登録し、ユーザーのパケットが途絶えたら発話を終える。 */
   public synchronized void tick() {
     if (utt == null) return;
     long now = clock.getAsLong();
     if (now - lastAudioMs >= c.vadEndSilenceMs()) { finish(); return; }
-    if (now - lastPartialMs >= c.partialMs() && bytes > snapBytes) {
-      try { out.flush(); } catch (IOException e) { abort(e); return; }
-      snapBytes = bytes; lastPartialMs = now;
-      enqueueAll(false);
+    boolean flushed = false;
+    for (String e : c.engines()) {
+      Partial state = partials.computeIfAbsent(e, k -> new Partial(utteranceStartedAtMs));
+      if (now - state.at < c.partialMsFor(e) || bytes <= state.bytes) continue;
+      if (!flushed) {
+        try { out.flush(); } catch (IOException ex) { abort(ex); return; }
+        flushed = true;
+      }
+      state.at = now; state.bytes = bytes;
+      db.enqueue(utt, nextRevision(), false, path.toString(), bytes, e);
     }
   }
 

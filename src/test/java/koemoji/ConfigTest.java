@@ -74,6 +74,29 @@ class ConfigTest {
     assertEquals(300, c.padMsFor("reazon-ja"));
   }
 
+  @Test void partialIntervalDefaultsToThePipelineValueAndIsShorterForTheAzureEngine() {
+    var c = of(Map.of());
+    assertEquals(2000, c.partialMsFor("sensevoice"));
+    assertEquals(500, c.partialMsFor("azure-mai-transcribe-2"));
+    assertEquals(800, of(Map.of("PARTIAL_INTERVAL_MS", "800")).partialMsFor("sensevoice"));
+  }
+
+  @Test void partialMsByEngineOverridesOnlyTheNamedEngines() {
+    var c = of(Map.of("ASR_PARTIAL_MS_BY_ENGINE", " azure-mai-transcribe-2 : 250 ,, reazon-ja:4000, "));
+    assertEquals(250, c.partialMsFor("azure-mai-transcribe-2"));
+    assertEquals(4000, c.partialMsFor("reazon-ja"));
+    assertEquals(2000, c.partialMsFor("sensevoice"));
+  }
+
+  @Test void partialMsByEngineRejectsMalformedAndNonPositiveValues() {
+    assertEquals("ASR_PARTIAL_MS_BY_ENGINE ms must be an integer: reazon-ja:long",
+        assertThrows(NumberFormatException.class, () -> of(Map.of("ASR_PARTIAL_MS_BY_ENGINE", "reazon-ja:long"))).getMessage());
+    assertEquals("ASR_PARTIAL_MS_BY_ENGINE ms must be positive: reazon-ja:0",
+        assertThrows(IllegalArgumentException.class, () -> of(Map.of("ASR_PARTIAL_MS_BY_ENGINE", "reazon-ja:0"))).getMessage());
+    assertEquals("ASR_PARTIAL_MS_BY_ENGINE entries must be name:ms: reazon-ja",
+        assertThrows(IllegalArgumentException.class, () -> of(Map.of("ASR_PARTIAL_MS_BY_ENGINE", "reazon-ja"))).getMessage());
+  }
+
   @Test void padMsByEngineOverridesOnlyTheNamedEngines() {
     var c = of(Map.of("ASR_PAD_MS", "300", "ASR_PAD_MS_BY_ENGINE", "reazon-ja:600,sensevoice:0"));
     assertEquals(600, c.padMsFor("reazon-ja"));
