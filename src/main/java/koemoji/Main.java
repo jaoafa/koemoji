@@ -1,5 +1,7 @@
 package koemoji;
 
+import koemoji.asr.AsrEngine;
+import koemoji.asr.AzureMaiStreamingEngine;
 import koemoji.asr.Models;
 import koemoji.asr.SherpaEngine;
 import koemoji.asr.Worker;
@@ -48,7 +50,9 @@ public final class Main {
     if (c.maxUtteranceMs() <= 0) throw new IllegalStateException("MAX_UTTERANCE_MS must be positive: " + c.maxUtteranceMs());
     if (c.vadEndSilenceMs() <= 0) throw new IllegalStateException("VAD_END_SILENCE_MS must be positive: " + c.vadEndSilenceMs());
     for (String e : java.util.stream.Stream.concat(c.engines().stream(), c.workerEngines().stream()).toList())
-      if (!SherpaEngine.DIRS.containsKey(e)) throw new IllegalStateException("Unknown engine: " + e + " (known: " + SherpaEngine.DIRS.keySet() + ")");
+      if (!AsrEngine.known().contains(e)) throw new IllegalStateException("Unknown engine: " + e + " (known: " + AsrEngine.known() + ")");
+    if (c.worker() && java.util.Collections.frequency(c.workerEngines(), AzureMaiStreamingEngine.NAME) > 1)
+      throw new IllegalStateException("WORKER_ENGINES must run " + AzureMaiStreamingEngine.NAME + " on a single thread (its WebSocket session follows one thread)");
     if (c.capture() && c.worker())
       for (String e : c.engines())
         if (!c.workerEngines().contains(e)) throw new IllegalStateException("No worker for engine " + e + " (add it to WORKER_ENGINES)");
@@ -64,6 +68,9 @@ public final class Main {
     requireKnownEngines("ASR_DECODING_METHOD_BY_ENGINE", c.decodingMethodByEngine().keySet());
     requireKnownEngines("ASR_BLANK_PENALTY_BY_ENGINE", c.blankPenaltyByEngine().keySet());
     requireKnownEngines("ASR_MIN_AVG_LOG_PROB_BY_ENGINE", c.minAvgLogProbByEngine().keySet());
+    rejectStreamingEngine("ASR_PAD_MS_BY_ENGINE", c.padMsByEngine().keySet());
+    rejectStreamingEngine("ASR_NORMALIZE_ENGINES", c.normalizeEngines());
+    rejectStreamingEngine("ASR_MIN_AVG_LOG_PROB_BY_ENGINE", c.minAvgLogProbByEngine().keySet());
     // SherpaEngine を作るのは worker だけなので、capture だけのノードや ASR_ENGINES にだけ挙げたエンジンは対象にしない
     for (String e : c.worker() ? c.workerEngines().stream().distinct().toList() : java.util.List.<String>of()) {
       try {
@@ -74,9 +81,16 @@ public final class Main {
     }
   }
 
+  /** 続きだけを送るストリーミングのエンジンには、前処理も信頼度の判定も掛からないので、黙って無視されないよう弾く。 */
+  private static void rejectStreamingEngine(String variable, java.util.Collection<String> names) {
+    if (names.contains(AzureMaiStreamingEngine.NAME))
+      throw new IllegalStateException(variable + " must not name " + AzureMaiStreamingEngine.NAME
+          + " (padding, normalization and confidence filtering do not apply to it)");
+  }
+
   private static void requireKnownEngines(String variable, java.util.Collection<String> names) {
     for (String e : names)
-      if (!SherpaEngine.DIRS.containsKey(e))
-        throw new IllegalStateException("Unknown engine: " + e + " in " + variable + " (known: " + SherpaEngine.DIRS.keySet() + ")");
+      if (!AsrEngine.known().contains(e))
+        throw new IllegalStateException("Unknown engine: " + e + " in " + variable + " (known: " + AsrEngine.known() + ")");
   }
 }
