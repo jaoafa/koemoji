@@ -59,6 +59,7 @@ public final class Models {
 
   private static void fetchArchive(Config c, String engine) throws IOException {
     String dir = SherpaEngine.DIRS.get(engine);
+    if (dir == null) return;  // クラウドのエンジンにダウンロードするモデルはない
     Path target = c.modelsDir().resolve(dir);
     if (Files.isDirectory(target)) return;
     String archive = ARCHIVE.getOrDefault(engine, dir);

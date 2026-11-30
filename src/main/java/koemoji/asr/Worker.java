@@ -93,7 +93,7 @@ public final class Worker {
     try {
       float[] raw = read(j.audioPath(), j.snapshotBytes());
       long t = System.nanoTime();
-      AsrEngine.Result result = recognize(engine, raw, c, engineName, j.isFinal());
+      AsrEngine.Result result = recognize(engine, raw, c, engineName, j.isFinal(), j.utteranceId());
       long took = System.nanoTime() - t;
       db.complete(j.id(), id, result.text(), result.logProbabilitySum(), result.scoredTokenCount());
       stats.merge(engineName + "|" + (j.isFinal() ? "final" : "partial"), new long[] {1, took},
@@ -109,10 +109,15 @@ public final class Worker {
    * 空の結果を返す (表示されない)。ほぼ無音かどうかは正規化の前の音声で判定し、その場合はエンジンを実行しない。
    */
   public static AsrEngine.Result recognize(AsrEngine engine, float[] raw, Config c, String engineName, boolean isFinal) {
+    return recognize(engine, raw, c, engineName, isFinal, null);
+  }
+
+  /** ストリーミングのエンジンは前回の続きだけを送るため、スナップショットごとに変わる前処理(正規化・前後の無音)は掛けない。 */
+  public static AsrEngine.Result recognize(AsrEngine engine, float[] raw, Config c, String engineName, boolean isFinal, String utteranceId) {
     var discarded = new AsrEngine.Result("", 0, 0);
     if (peak(raw) < c.minPeak()) return discarded;
-    float[] pcm = preprocess(raw, c, engineName);
-    AsrEngine.Result result = isFinal ? engine.recognizeFinal(pcm) : engine.recognizePartial(pcm);
+    float[] pcm = engine.capabilities().nativeStreaming() ? raw : preprocess(raw, c, engineName);
+    AsrEngine.Result result = isFinal ? engine.recognizeFinal(utteranceId, pcm) : engine.recognizePartial(utteranceId, pcm);
     boolean lowConfidence = result.scoredTokenCount() > 0
         && result.logProbabilitySum() / result.scoredTokenCount() < c.minAvgLogProbFor(engineName);
     return lowConfidence ? discarded : result;

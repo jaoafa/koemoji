@@ -68,7 +68,23 @@ Discord 上で、文字起こしを投稿したいテキストチャンネルで
 
 同梱の `compose.yaml` は、`ASR_THREADS` を `2`、`ASR_LANGUAGE` を `ja`、`ASR_PAD_MS` を `300` に設定しています。この表の既定値は、環境変数を指定しなかったときのアプリの値です。
 
-エンジン: `sensevoice`、`reazon-ja`、`reazon-ja-en`、`qwen3-asr`、`whisper-small`、`whisper-turbo`、`parakeet-ja`、`dolphin-small`(`SherpaEngine.DIRS` 参照)。
+エンジン: `sensevoice`、`reazon-ja`、`reazon-ja-en`、`qwen3-asr`、`whisper-small`、`whisper-turbo`、`parakeet-ja`、`dolphin-small`(`SherpaEngine.DIRS` 参照)、`azure-mai-transcribe-2`(次節)。
+
+### Azure MAI-Transcribe-2-Streaming
+
+`azure-mai-transcribe-2` は、Azure の MAI-Transcribe-2-Streaming を OpenAI Realtime 互換の WebSocket で使うクラウドのエンジンです。public preview のため、Microsoft は本番での利用を勧めていません。Discord の音声が Azure へ送信されるので、`ASR_ENGINES` に挙げたときだけ有効になります。
+
+| 変数 | 説明 |
+|---|---|
+| `AZURE_MAI_ENDPOINT` | Foundry リソースのルート URL(例: `https://<リソース名>.services.ai.azure.com`) |
+| `AZURE_MAI_API_KEY` | API キー。Microsoft Entra 認証には対応していません |
+| `AZURE_MAI_DEPLOYMENT_NAME` | Foundry にデプロイした MAI-Transcribe-2-Streaming のデプロイ名 |
+
+- 接続は発話ごとに 1 本持ち、同じ発話の次のジョブでは前回送った続きだけを送ります。確定は、VAD が発話の終わりを検出した final ジョブで commit して受け取ります。commit 済みの接続は、次の発話のために 2 本まで保持して使い回します。
+- 接続はワーカースレッドに固定されるため、このエンジンのワーカーは 1 スレッドだけです(`WORKER_ENGINES` で `:2` 以上にすると起動時にエラーになります)。複数のワーカープロセスに分けると、発話の途中でプロセスが替わるたびに接続を張り直して先頭から送り直します。
+- 続きを送る方式のため、このエンジンには `ASR_PAD_MS` の前後の無音と `ASR_NORMALIZE_ENGINES` の正規化を適用しません。信頼度を返さないので、`ASR_MIN_AVG_LOG_PROB_BY_ENGINE` も効きません。効かない設定を黙って受け付けないよう、`ASR_PAD_MS_BY_ENGINE`、`ASR_NORMALIZE_ENGINES`、`ASR_MIN_AVG_LOG_PROB_BY_ENGINE` にこのエンジンを書くと起動時にエラーになります。
+- 複数人の発話が重なっても、発話ごとの接続があるので張り直しは起きません。同時に進む発話は 4 つまでで、5 つ以上になると最も長く使われていない発話の接続を閉じ、その発話の次のジョブは先頭から送り直します。結果は正しく出ます。
+- 言語は `ASR_LANGUAGE` を渡します。空にすると自動判定です。
 
 ### 発話検出・認識の調整
 

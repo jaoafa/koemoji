@@ -2,7 +2,8 @@ package koemoji;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-import koemoji.asr.SherpaEngine;
+import koemoji.asr.AsrEngine;
+import koemoji.asr.AzureMaiStreamingEngine;
 
 import java.nio.file.Files;
 import java.util.HashMap;
@@ -33,6 +34,20 @@ class MainTest {
         "MODE", "capture", "ASR_ENGINES", "sensevoice,reazon-ja", "WORKER_ENGINES", "sensevoice"))));
   }
 
+  @Test void validateAcceptsTheAzureEngineOnOneThreadOnly() throws Exception {
+    assertDoesNotThrow(() -> Main.validate(config(Map.of("ASR_ENGINES", AzureMaiStreamingEngine.NAME))));
+    assertRejected(Map.of("ASR_ENGINES", AzureMaiStreamingEngine.NAME, "WORKER_ENGINES", AzureMaiStreamingEngine.NAME + ":2"),
+        "WORKER_ENGINES must run " + AzureMaiStreamingEngine.NAME + " on a single thread (its WebSocket session follows one thread)");
+  }
+
+  @Test void validateRejectsPerEngineSettingsThatTheStreamingEngineIgnores() throws Exception {
+    String n = AzureMaiStreamingEngine.NAME;
+    String tail = " must not name " + n + " (padding, normalization and confidence filtering do not apply to it)";
+    assertRejected(Map.of("ASR_ENGINES", n, "ASR_PAD_MS_BY_ENGINE", n + ":500"), "ASR_PAD_MS_BY_ENGINE" + tail);
+    assertRejected(Map.of("ASR_ENGINES", n, "ASR_NORMALIZE_ENGINES", n), "ASR_NORMALIZE_ENGINES" + tail);
+    assertRejected(Map.of("ASR_ENGINES", n, "ASR_MIN_AVG_LOG_PROB_BY_ENGINE", n + ":-1"), "ASR_MIN_AVG_LOG_PROB_BY_ENGINE" + tail);
+  }
+
   private static void assertRejected(Map<String, String> env, String message) {
     var e = assertThrows(IllegalStateException.class, () -> Main.validate(config(env)));
     assertEquals(message, e.getMessage());
@@ -40,7 +55,7 @@ class MainTest {
 
   @Test void validateRejectsAnUnknownEngineInTheDecodingMethodList() throws Exception {
     assertRejected(Map.of("ASR_DECODING_METHOD_BY_ENGINE", "nope:greedy_search"),
-        "Unknown engine: nope in ASR_DECODING_METHOD_BY_ENGINE (known: " + SherpaEngine.DIRS.keySet() + ")");
+        "Unknown engine: nope in ASR_DECODING_METHOD_BY_ENGINE (known: " + AsrEngine.known() + ")");
   }
 
   @Test void validateRejectsADecodingMethodTheWorkersCannotRun() throws Exception {
@@ -61,12 +76,12 @@ class MainTest {
 
   @Test void validateRejectsAnUnknownEngineInTheBlankPenaltyList() throws Exception {
     assertRejected(Map.of("ASR_BLANK_PENALTY_BY_ENGINE", "nope:1.0"),
-        "Unknown engine: nope in ASR_BLANK_PENALTY_BY_ENGINE (known: " + SherpaEngine.DIRS.keySet() + ")");
+        "Unknown engine: nope in ASR_BLANK_PENALTY_BY_ENGINE (known: " + AsrEngine.known() + ")");
   }
 
   @Test void validateRejectsAnUnknownEngineInTheMinAvgLogProbList() throws Exception {
     assertRejected(Map.of("ASR_MIN_AVG_LOG_PROB_BY_ENGINE", "nope:-0.5"),
-        "Unknown engine: nope in ASR_MIN_AVG_LOG_PROB_BY_ENGINE (known: " + SherpaEngine.DIRS.keySet() + ")");
+        "Unknown engine: nope in ASR_MIN_AVG_LOG_PROB_BY_ENGINE (known: " + AsrEngine.known() + ")");
   }
 
   @Test void validateRejectsABlankPenaltyTheWorkersCannotUse() throws Exception {

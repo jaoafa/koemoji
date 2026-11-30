@@ -1,7 +1,7 @@
 package koemoji.replay;
 
 import koemoji.Config;
-import koemoji.asr.SherpaEngine;
+import koemoji.asr.AsrEngine;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -112,8 +112,8 @@ public record ReplayArgs(Path audioDir, List<String> engines, Path queueDb, Path
   private static List<String> engines(String v) {
     var out = new ArrayList<String>();
     for (String e : items(v)) {
-      if (!SherpaEngine.DIRS.containsKey(e))
-        throw new IllegalArgumentException("Unknown engine in --engines: " + e + " (known: " + SherpaEngine.DIRS.keySet() + ")");
+      if (!AsrEngine.known().contains(e))
+        throw new IllegalArgumentException("Unknown engine in --engines: " + e + " (known: " + AsrEngine.known() + ")");
       if (out.contains(e)) throw new IllegalArgumentException("--engines names an engine twice: " + e);
       out.add(e);
     }
