@@ -1,5 +1,7 @@
 package koemoji.queue;
 
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import koemoji.Config;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -66,7 +68,7 @@ class DbTest {
     assertEquals("こんにちは", busy.pollDone().get(0).text());
   }
 
-  @Test void enqueueFailsWithBusyAfterOneRetryWhileLockIsHeld() throws Exception {
+  @Test void enqueueFailsWithBusyAfterRetriesWhileLockIsHeld() throws Exception {
     var busy = new Db(cfg, 300);
     try (var h = holdWriteLock()) {
       long start = System.nanoTime();
@@ -74,10 +76,136 @@ class DbTest {
       long tookMs = (System.nanoTime() - start) / 1_000_000;
       var cause = assertInstanceOf(org.sqlite.SQLiteException.class, e.getCause());
       assertEquals(5, cause.getResultCode().code & 0xff);
-      assertTrue(tookMs >= 600, "took " + tookMs + " ms");
+      assertTrue(tookMs >= 1100, "took " + tookMs + " ms");
       release(h);
     }
     assertTrue(busy.counts().isEmpty());
+  }
+
+  @Test void busyFailureLogsOperationElapsedAndWalSizeForEachAttempt() throws Exception {
+    var busy = new Db(cfg, 300);
+    var logs = captureDbLogs();
+    try (var h = holdWriteLock()) {
+      assertThrows(IllegalStateException.class, () -> busy.enqueue("u1", 1, true, "/x/u1", 100, "e"));
+      release(h);
+    } finally {
+      stopCapturing(logs);
+    }
+    var diagnostics = logs.list.stream().map(ILoggingEvent::getFormattedMessage)
+        .filter(m -> m.contains("hit SQLITE_BUSY after")).toList();
+    assertEquals(3, diagnostics.size(), diagnostics.toString());
+    for (String m : diagnostics) {
+      assertTrue(m.matches("enqueue hit SQLITE_BUSY after \\d+ ms \\(in use: \\d+, idle: \\d+, wal: \\d+ bytes\\)"), m);
+    }
+  }
+
+  @Test void failSucceedsWhenLockIsReleasedBeforeTheRetryAndEndsFailed() throws Exception {
+    var busy = new Db(cfg, 300);
+    busy.enqueue("u1", 1, true, "/x/u1", 100, "e");
+    var job = busy.claim("w", "e").get();
+    failWhileLockIsHeldThenReleased(busy, job, 0);
+    var done = busy.pollDone();
+    assertEquals(1, done.size());
+    assertEquals("failed", done.get(0).status());
+  }
+
+  @Test void failSucceedsWhenLockIsReleasedBeforeTheRetryAndRequeuesWithRetryCount() throws Exception {
+    var busy = new Db(cfg, 300);
+    busy.enqueue("u1", 1, true, "/x/u1", 100, "e");
+    var job = busy.claim("w", "e").get();
+    failWhileLockIsHeldThenReleased(busy, job, 1);
+    assertEquals(1, busy.claim("w", "e").get().retryCount());
+  }
+
+  private void failWhileLockIsHeldThenReleased(Db busy, Db.Job job, int retryMax) throws Exception {
+    try (var h = holdWriteLock()) {
+      var f = java.util.concurrent.CompletableFuture.runAsync(() -> busy.fail(job, "w", "boom", retryMax, 0));
+      Thread.sleep(400);
+      release(h);
+      f.get(5, java.util.concurrent.TimeUnit.SECONDS);
+    }
+  }
+
+  @Test void claimOnEmptyQueueDoesNotTakeTheWriteLock() throws Exception {
+    var busy = new Db(cfg, 300);
+    try (var h = holdWriteLock()) {
+      assertTrue(busy.claim("w", "e").isEmpty());
+      release(h);
+    }
+  }
+
+  @Test void sequentialCallsReuseOneConnection() {
+    for (int i = 0; i < 100; i++) {
+      enqueue("u" + i, 1, true, "e");
+      db.claim("w", "e");
+      db.counts();
+    }
+    assertEquals(1, db.openedConnections());
+  }
+
+  @Test void concurrentCallsOpenAtMostEightConnections() throws Exception {
+    var pool = java.util.concurrent.Executors.newFixedThreadPool(8);
+    try {
+      var futures = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+      for (int t = 0; t < 8; t++) {
+        int n = t;
+        futures.add(pool.submit(() -> {
+          for (int i = 0; i < 100; i++) {
+            enqueue("t" + n + "-" + i, 1, true, "e");
+            db.claim("w" + n, "e");
+            db.counts();
+          }
+        }));
+      }
+      for (var f : futures) f.get(60, java.util.concurrent.TimeUnit.SECONDS);
+    } finally {
+      pool.shutdownNow();
+    }
+    assertTrue(db.openedConnections() <= 8, "opened " + db.openedConnections());
+  }
+
+  @Test void connectionIsResetAfterFailureInsideTransaction() {
+    assertThrows(IllegalStateException.class, () -> db.tx(c -> {
+      c.setAutoCommit(false);
+      try (var s = c.createStatement()) {
+        s.executeUpdate("INSERT INTO jobs(utterance_id,revision,is_final,audio_path,snapshot_bytes,engine,status,next_run_at,created_at)"
+            + " VALUES('leak',1,1,'/x/leak',1,'leak','queued',0,0)");
+      }
+      throw new java.sql.SQLException("boom");
+    }));
+    enqueue("u1", 1, true, "e");
+    assertEquals(Map.of("e|queued", 1L), db.counts());
+  }
+
+  @Test void slowOperationIsLoggedWithOperationNameAcquireAndRunTimes() {
+    var logs = captureDbLogs();
+    try {
+      db.tx(c -> { sleep(1100); return null; });
+      db.tx(c -> null);
+    } finally {
+      stopCapturing(logs);
+    }
+    assertEquals(1, logs.list.size(), logs.list.toString());
+    assertTrue(logs.list.get(0).getFormattedMessage()
+        .matches("slow db op slowOperationIsLoggedWithOperationNameAcquireAndRunTimes: acquire \\d+ ms, run \\d+ ms"),
+        logs.list.get(0).getFormattedMessage());
+  }
+
+  private static void sleep(long ms) {
+    try { Thread.sleep(ms); } catch (InterruptedException e) { throw new IllegalStateException(e); }
+  }
+
+  private static ListAppender<ILoggingEvent> captureDbLogs() {
+    var logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(Db.class);
+    var appender = new ListAppender<ILoggingEvent>();
+    appender.start();
+    logger.addAppender(appender);
+    return appender;
+  }
+
+  private static void stopCapturing(ListAppender<ILoggingEvent> appender) {
+    ((ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(Db.class)).detachAppender(appender);
+    appender.stop();
   }
 
   @Test void nonBusyFailureIsNotRetried() {
