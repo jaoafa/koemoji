@@ -4,8 +4,11 @@ import koemoji.Config;
 
 import java.io.IOException;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.sql.*;
 import java.util.*;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** capture と worker のプロセスが共有する、SQLite によるジョブキュー。WAL を使い、ジョブの取得はアトミックに行う。 */
 public final class Db {
@@ -20,9 +23,17 @@ public final class Db {
   private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(Db.class);
   private static final int SQLITE_BUSY = 5;
   private static final long BUSY_RETRY_WAIT_MS = 200;
+  private static final int BUSY_RETRIES = 2;
+  private static final int MAX_IDLE = 8;
+  private static final long SLOW_OP_MS = 1_000;
 
   private final String url;
+  private final Path walPath;
   private final int busyTimeoutMs;
+  private final AtomicInteger opened = new AtomicInteger();
+  private final AtomicInteger inUse = new AtomicInteger();
+  // 接続はスレッドに紐づけない。スレッドが入れ替わっても、接続が漏れないようにするため
+  private final ArrayBlockingQueue<Connection> idle = new ArrayBlockingQueue<>(MAX_IDLE);
 
   public Db(Config cfg) {
     this(cfg, 10_000);
@@ -33,6 +44,7 @@ public final class Db {
       mkdirs(cfg);
     } catch (IOException e) { throw new java.io.UncheckedIOException(e); }
     url = "jdbc:sqlite:" + cfg.queueDb();
+    walPath = Path.of(cfg.queueDb() + "-wal");
     this.busyTimeoutMs = busyTimeoutMs;
     // journal_mode は DB に永続する。接続のたびに適用するとロックを要するため、ここで 1 回だけ設定する
     tx(c -> {
@@ -100,28 +112,102 @@ public final class Db {
     Properties p = new Properties();
     p.setProperty("busy_timeout", String.valueOf(busyTimeoutMs));
     p.setProperty("synchronous", "NORMAL");
-    return DriverManager.getConnection(url, p);
+    var c = DriverManager.getConnection(url, p);
+    opened.incrementAndGet();
+    return c;
   }
+
+  /** これまでに開いた物理接続の累計。 */
+  int openedConnections() { return opened.get(); }
 
   <T> T tx(Sql<T> f) {
-    try (Connection c = conn()) { return f.run(c); }
-    catch (SQLException e) { throw new IllegalStateException(e); }
+    return tx(null, f);
   }
 
-  /** SQLITE_BUSY のときだけ、新しい接続で 1 回やり直す。f はロールバックされても再実行して安全な処理に限る。 */
-  <T> T txRetryingBusy(String op, Sql<T> f) {
+  /** op が null のときは、ログに出す操作名を呼び出し元のメソッド名から解決する。 */
+  private <T> T tx(String op, Sql<T> f) {
+    long start = System.nanoTime();
+    long acquiredAt = start;
+    boolean busy = false;
+    Connection c = null;
+    inUse.incrementAndGet();
     try {
-      return tx(f);
-    } catch (IllegalStateException e) {
-      if (!(e.getCause() instanceof org.sqlite.SQLiteException se) || (se.getResultCode().code & 0xff) != SQLITE_BUSY) throw e;
-      log.warn("{} hit SQLITE_BUSY; retrying once", op, e);
-      try {
-        Thread.sleep(BUSY_RETRY_WAIT_MS);
-      } catch (InterruptedException ie) {
-        Thread.currentThread().interrupt();
-        throw e;
+      c = idle.poll();
+      if (c == null) c = conn();
+      acquiredAt = System.nanoTime();
+      return f.run(c);
+    } catch (SQLException e) {
+      busy = isBusy(e);
+      throw new IllegalStateException(e);
+    } finally {
+      giveBack(c);
+      long end = System.nanoTime();
+      int using = inUse.getAndDecrement();
+      if (busy) {
+        log.warn("{} hit SQLITE_BUSY after {} ms (in use: {}, idle: {}, wal: {} bytes)", op != null ? op : callerOf(),
+            (end - start) / 1_000_000, using, idle.size(), walBytes());
+      } else if (end - start >= SLOW_OP_MS * 1_000_000) {
+        log.warn("slow db op {}: acquire {} ms, run {} ms", op != null ? op : callerOf(),
+            (acquiredAt - start) / 1_000_000, (end - acquiredAt) / 1_000_000);
       }
-      return tx(f);
+    }
+  }
+
+  /** 未完了のトランザクションは rollback して autoCommit を戻し、プールで再利用する。リセットに失敗した接続と、プールが満杯のときの接続は閉じる。 */
+  private void giveBack(Connection c) {
+    if (c == null) return;
+    boolean reusable = false;
+    try {
+      if (!c.getAutoCommit()) {
+        c.rollback();
+        c.setAutoCommit(true);
+      }
+      reusable = idle.offer(c);
+    } catch (SQLException e) {
+      log.warn("discarding a connection that could not be reset", e);
+    }
+    if (!reusable) {
+      try {
+        c.close();
+      } catch (SQLException e) {
+        log.warn("could not close a connection", e);
+      }
+    }
+  }
+
+  private static boolean isBusy(Throwable e) {
+    return e instanceof org.sqlite.SQLiteException se && (se.getResultCode().code & 0xff) == SQLITE_BUSY;
+  }
+
+  private static String callerOf() {
+    var own = List.of("callerOf", "tx", "txRetryingBusy");
+    return StackWalker.getInstance().walk(s -> s.map(StackWalker.StackFrame::getMethodName)
+        .filter(n -> !own.contains(n) && !n.startsWith("lambda$")).findFirst().orElse("unknown"));
+  }
+
+  private long walBytes() {
+    try {
+      return Files.size(walPath);
+    } catch (IOException e) {
+      return -1;
+    }
+  }
+
+  /** SQLITE_BUSY のときだけ、新しいトランザクションで最大 BUSY_RETRIES 回やり直す。f はロールバックされても再実行して安全な処理に限る。 */
+  <T> T txRetryingBusy(String op, Sql<T> f) {
+    for (int attempt = 0; ; attempt++) {
+      try {
+        return tx(op, f);
+      } catch (IllegalStateException e) {
+        if (!isBusy(e.getCause()) || attempt >= BUSY_RETRIES) throw e;
+        log.warn("{} hit SQLITE_BUSY; retrying", op);
+        try {
+          Thread.sleep(BUSY_RETRY_WAIT_MS);
+        } catch (InterruptedException ie) {
+          Thread.currentThread().interrupt();
+          throw e;
+        }
+      }
     }
   }
 
@@ -150,6 +236,13 @@ public final class Db {
   public Optional<Job> claim(String worker, String engine) {
     return tx(c -> {
       long now = System.currentTimeMillis();
+      // キューが空のときに書き込みトランザクションを張らない。取得の可否は、下の UPDATE の 1 文だけで決まる
+      try (var q = c.prepareStatement("SELECT 1 FROM jobs WHERE status='queued' AND engine=? AND next_run_at<=? LIMIT 1")) {
+        q.setString(1, engine); q.setLong(2, now);
+        try (var r = q.executeQuery()) {
+          if (!r.next()) return Optional.empty();
+        }
+      }
       try (var p = c.prepareStatement("""
           UPDATE jobs SET status='processing', worker_id=?, started_at=? WHERE job_id=(
             SELECT job_id FROM jobs WHERE status='queued' AND engine=? AND next_run_at<=?
@@ -182,7 +275,7 @@ public final class Db {
 
   /** final は retryMax まで指数バックオフで再試行する。partial は使い捨てなので、そのまま失敗にする。 */
   public void fail(Job j, String worker, String err, int retryMax, int backoffMs) {
-    tx(c -> {
+    txRetryingBusy("fail", c -> {
       long now = System.currentTimeMillis();
       boolean retry = j.isFinal() && j.retryCount() < retryMax;
       try (var p = c.prepareStatement(retry
@@ -383,7 +476,7 @@ public final class Db {
 
   /** 指定した engine ごとの投稿先チャンネル。投稿先のない engine は含まれない。 */
   public Map<String, Long> routesOf(long guild, Collection<String> engines) {
-    return tx(c -> {
+    return txRetryingBusy("routesOf", c -> {
       var saved = new HashMap<String, Long>();
       try (var p = c.prepareStatement("SELECT engine, channel_id FROM guild_channels WHERE guild_id=?")) {
         p.setLong(1, guild);
