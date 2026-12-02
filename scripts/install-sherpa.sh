@@ -12,10 +12,13 @@ tar -xzf "$tmp/source.tar.gz" --strip-components=1 -C "$tmp/source"
 git -C "$tmp/source" apply --check "$PWD/patches/sherpa-confidence.patch"
 git -C "$tmp/source" apply "$PWD/patches/sherpa-confidence.patch"
 
+# kaldi_native_io は Python バインディングを無効にしても find_package(Python3) を無条件に実行する。
+# 値は Python 側のターゲット (ビルドしない) でしか使われないので、インタプリタを入れずダミーを渡して回避する。
 cmake -S "$tmp/source" -B "$tmp/build" \
   -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_INSTALL_PREFIX="$tmp/install" \
   -DBUILD_SHARED_LIBS=ON \
+  -DPYTHON_EXECUTABLE=/bin/false \
   -DSHERPA_ONNX_ENABLE_BINARY=OFF \
   -DSHERPA_ONNX_ENABLE_C_API=OFF \
   -DSHERPA_ONNX_ENABLE_JNI=ON \
