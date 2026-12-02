@@ -1,73 +1,8 @@
-diff --git a/sherpa-onnx/java-api/src/main/java/com/k2fsa/sherpa/onnx/OfflineRecognizerResult.java b/sherpa-onnx/java-api/src/main/java/com/k2fsa/sherpa/onnx/OfflineRecognizerResult.java
---- a/sherpa-onnx/java-api/src/main/java/com/k2fsa/sherpa/onnx/OfflineRecognizerResult.java
-+++ b/sherpa-onnx/java-api/src/main/java/com/k2fsa/sherpa/onnx/OfflineRecognizerResult.java
-@@ -10,8 +10,9 @@
-     private final String emotion;
-     private final String event;
-     private final float[] durations;
-+    private final float[] ysLogProbs;
- 
--    public OfflineRecognizerResult(String text, String[] tokens, float[] timestamps, String lang, String emotion, String event, float[] durations) {
-+    public OfflineRecognizerResult(String text, String[] tokens, float[] timestamps, String lang, String emotion, String event, float[] durations, float[] ysLogProbs) {
-         this.text = text;
-         this.tokens = tokens;
-         this.timestamps = timestamps;
-@@ -19,6 +20,7 @@
-         this.emotion = emotion;
-         this.event = event;
-         this.durations = durations;
-+        this.ysLogProbs = ysLogProbs;
-     }
- 
-     public String getText() {
-@@ -48,4 +50,8 @@
-     public float[] getDurations() {
-         return durations;
-     }
-+
-+    public float[] getYsLogProbs() {
-+        return ysLogProbs;
-+    }
- }
-diff --git a/sherpa-onnx/jni/offline-recognizer.cc b/sherpa-onnx/jni/offline-recognizer.cc
---- a/sherpa-onnx/jni/offline-recognizer.cc
-+++ b/sherpa-onnx/jni/offline-recognizer.cc
-@@ -661,7 +661,7 @@
-   jmethodID ctor =
-       env->GetMethodID(cls, "<init>",
-                        "(Ljava/lang/String;[Ljava/lang/String;[FLjava/lang/"
--                       "String;Ljava/lang/String;Ljava/lang/String;[F)V");
-+                       "String;Ljava/lang/String;Ljava/lang/String;[F[F)V");
-   jstring jtext = SafeNewStringUTF(env, result.text);
- 
-   jclass string_cls = env->FindClass("java/lang/String");
-@@ -686,9 +686,13 @@
-   jfloatArray jdurations = env->NewFloatArray(result.durations.size());
-   env->SetFloatArrayRegion(jdurations, 0, result.durations.size(),
-                            result.durations.data());
-+  jfloatArray jysLogProbs = env->NewFloatArray(result.ys_log_probs.size());
-+  env->SetFloatArrayRegion(jysLogProbs, 0, result.ys_log_probs.size(),
-+                           result.ys_log_probs.data());
- 
-   jobject jresult = env->NewObject(cls, ctor, jtext, jtokens, jtimestamps,
--                                   jlang, jemotion, jevent, jdurations);
-+                                   jlang, jemotion, jevent, jdurations,
-+                                   jysLogProbs);
- 
-   env->DeleteLocalRef(jtext);
-   env->DeleteLocalRef(jtokens);
-@@ -697,6 +701,7 @@
-   env->DeleteLocalRef(jemotion);
-   env->DeleteLocalRef(jevent);
-   env->DeleteLocalRef(jdurations);
-+  env->DeleteLocalRef(jysLogProbs);
-   env->DeleteLocalRef(cls);
- 
-   return jresult;  // returned object is safe
 diff --git a/sherpa-onnx/csrc/offline-ctc-decoder.h b/sherpa-onnx/csrc/offline-ctc-decoder.h
+index c9d1b36..d3da403 100644
 --- a/sherpa-onnx/csrc/offline-ctc-decoder.h
 +++ b/sherpa-onnx/csrc/offline-ctc-decoder.h
-@@ -26,6 +26,9 @@
+@@ -26,6 +26,9 @@ struct OfflineCtcDecoderResult {
    ///
    /// tokens.size() == timestamps.size()
    std::vector<int32_t> timestamps;
@@ -78,6 +13,7 @@ diff --git a/sherpa-onnx/csrc/offline-ctc-decoder.h b/sherpa-onnx/csrc/offline-c
  
  class OfflineCtcDecoder {
 diff --git a/sherpa-onnx/csrc/offline-ctc-greedy-search-decoder.cc b/sherpa-onnx/csrc/offline-ctc-greedy-search-decoder.cc
+index 59d16f5..6564e79 100644
 --- a/sherpa-onnx/csrc/offline-ctc-greedy-search-decoder.cc
 +++ b/sherpa-onnx/csrc/offline-ctc-greedy-search-decoder.cc
 @@ -5,6 +5,7 @@
@@ -88,7 +24,7 @@ diff --git a/sherpa-onnx/csrc/offline-ctc-greedy-search-decoder.cc b/sherpa-onnx
  #include <utility>
  #include <vector>
  
-@@ -32,17 +33,23 @@
+@@ -32,17 +33,23 @@ std::vector<OfflineCtcDecoderResult> OfflineCtcGreedySearchDecoder::Decode(
      int64_t prev_id = -1;
  
      for (int32_t t = 0; t != static_cast<int32_t>(p_log_probs_length[b]); ++t) {
@@ -118,9 +54,10 @@ diff --git a/sherpa-onnx/csrc/offline-ctc-greedy-search-decoder.cc b/sherpa-onnx
      }  // for (int32_t t = 0; ...)
  
 diff --git a/sherpa-onnx/csrc/offline-recognizer-ctc-impl.h b/sherpa-onnx/csrc/offline-recognizer-ctc-impl.h
+index c932766..36ffd6c 100644
 --- a/sherpa-onnx/csrc/offline-recognizer-ctc-impl.h
 +++ b/sherpa-onnx/csrc/offline-recognizer-ctc-impl.h
-@@ -45,6 +45,9 @@
+@@ -46,6 +46,9 @@ inline OfflineRecognitionResult Convert(const OfflineCtcDecoderResult &src,
      }
      auto sym = sym_table[src.tokens[i]];
      text.append(sym);
@@ -131,9 +68,10 @@ diff --git a/sherpa-onnx/csrc/offline-recognizer-ctc-impl.h b/sherpa-onnx/csrc/o
      if (sym.size() == 1 && (sym[0] < 0x20 || sym[0] > 0x7e)) {
        // for bpe models with byte_fallback
 diff --git a/sherpa-onnx/csrc/offline-recognizer-sense-voice-impl.h b/sherpa-onnx/csrc/offline-recognizer-sense-voice-impl.h
+index d3612b5..d5e97e2 100644
 --- a/sherpa-onnx/csrc/offline-recognizer-sense-voice-impl.h
 +++ b/sherpa-onnx/csrc/offline-recognizer-sense-voice-impl.h
-@@ -40,6 +40,9 @@
+@@ -40,6 +40,9 @@ inline OfflineRecognitionResult ConvertSenseVoiceResult(
    for (int32_t i = start; i < src.tokens.size(); ++i) {
      auto sym = sym_table[src.tokens[i]];
      text.append(sym);
@@ -143,3 +81,71 @@ diff --git a/sherpa-onnx/csrc/offline-recognizer-sense-voice-impl.h b/sherpa-onn
  
      r.tokens.push_back(std::move(sym));
    }
+diff --git a/sherpa-onnx/java-api/src/main/java/com/k2fsa/sherpa/onnx/OfflineRecognizerResult.java b/sherpa-onnx/java-api/src/main/java/com/k2fsa/sherpa/onnx/OfflineRecognizerResult.java
+index 69d64f3..e797baf 100644
+--- a/sherpa-onnx/java-api/src/main/java/com/k2fsa/sherpa/onnx/OfflineRecognizerResult.java
++++ b/sherpa-onnx/java-api/src/main/java/com/k2fsa/sherpa/onnx/OfflineRecognizerResult.java
+@@ -13,8 +13,9 @@ public class OfflineRecognizerResult {
+     // The decoded word IDs. Empty for greedy search decoding, non-empty when
+     // an HLG graph is used, i.e. when ctcFstDecoderConfig.graph is set.
+     private final int[] words;
++    private final float[] ysLogProbs;
+ 
+-    public OfflineRecognizerResult(String text, String[] tokens, float[] timestamps, String lang, String emotion, String event, float[] durations, int[] words) {
++    public OfflineRecognizerResult(String text, String[] tokens, float[] timestamps, String lang, String emotion, String event, float[] durations, int[] words, float[] ysLogProbs) {
+         this.text = text;
+         this.tokens = tokens;
+         this.timestamps = timestamps;
+@@ -23,6 +24,7 @@ public class OfflineRecognizerResult {
+         this.event = event;
+         this.durations = durations;
+         this.words = words;
++        this.ysLogProbs = ysLogProbs;
+     }
+ 
+     public String getText() {
+@@ -56,4 +58,8 @@ public class OfflineRecognizerResult {
+     public int[] getWords() {
+         return words;
+     }
++
++    public float[] getYsLogProbs() {
++        return ysLogProbs;
++    }
+ }
+diff --git a/sherpa-onnx/jni/offline-recognizer.cc b/sherpa-onnx/jni/offline-recognizer.cc
+index ab5948a..e530753 100644
+--- a/sherpa-onnx/jni/offline-recognizer.cc
++++ b/sherpa-onnx/jni/offline-recognizer.cc
+@@ -748,7 +748,7 @@ Java_com_k2fsa_sherpa_onnx_OfflineRecognizer_getResult(JNIEnv *env,
+   jmethodID ctor =
+       env->GetMethodID(cls, "<init>",
+                        "(Ljava/lang/String;[Ljava/lang/String;[FLjava/lang/"
+-                       "String;Ljava/lang/String;Ljava/lang/String;[F[I)V");
++                       "String;Ljava/lang/String;Ljava/lang/String;[F[I[F)V");
+   jstring jtext = SafeNewStringUTF(env, result.text);
+ 
+   jclass string_cls = env->FindClass("java/lang/String");
+@@ -780,8 +780,13 @@ Java_com_k2fsa_sherpa_onnx_OfflineRecognizer_getResult(JNIEnv *env,
+                            result.words.data());
+   }
+ 
++  jfloatArray jysLogProbs = env->NewFloatArray(result.ys_log_probs.size());
++  env->SetFloatArrayRegion(jysLogProbs, 0, result.ys_log_probs.size(),
++                           result.ys_log_probs.data());
++
+   jobject jresult = env->NewObject(cls, ctor, jtext, jtokens, jtimestamps,
+-                                   jlang, jemotion, jevent, jdurations, jwords);
++                                   jlang, jemotion, jevent, jdurations, jwords,
++                                   jysLogProbs);
+ 
+   env->DeleteLocalRef(jtext);
+   env->DeleteLocalRef(jtokens);
+@@ -791,6 +796,7 @@ Java_com_k2fsa_sherpa_onnx_OfflineRecognizer_getResult(JNIEnv *env,
+   env->DeleteLocalRef(jevent);
+   env->DeleteLocalRef(jdurations);
+   env->DeleteLocalRef(jwords);
++  env->DeleteLocalRef(jysLogProbs);
+   env->DeleteLocalRef(cls);
+ 
+   return jresult;  // returned object is safe
