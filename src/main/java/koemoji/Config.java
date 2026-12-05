@@ -26,7 +26,7 @@ public record Config(
     String decodingMethod, Map<String, String> decodingMethodByEngine, int maxActivePaths,
     boolean sensevoiceItn, float normalizeSilenceDbfs, Map<String, Float> blankPenaltyByEngine,
     float minPeak, Map<String, Float> minAvgLogProbByEngine, int healthMaxQueueAgeSec, int queueStallWarnSec,
-    Map<String, Integer> partialMsByEngine) {
+    Map<String, Integer> partialMsByEngine, int jobStartWaitWarnSec, double agreementLowThreshold) {
 
   public static final String DEFAULT_MESSAGE_FORMAT = "`{user}`: `{text}`";
   public static final String GREEDY_SEARCH = "greedy_search";
@@ -76,7 +76,18 @@ public record Config(
         minAvgLogProbByEngine("ASR_MIN_AVG_LOG_PROB_BY_ENGINE", s.apply("ASR_MIN_AVG_LOG_PROB_BY_ENGINE", "")),
         nonNegative("HEALTH_MAX_QUEUE_AGE_SEC", i.applyAsInt("HEALTH_MAX_QUEUE_AGE_SEC", 1800)),
         nonNegative("QUEUE_STALL_WARN_SEC", i.applyAsInt("QUEUE_STALL_WARN_SEC", 300)),
-        partialMsByEngine("ASR_PARTIAL_MS_BY_ENGINE", s.apply("ASR_PARTIAL_MS_BY_ENGINE", "")));
+        partialMsByEngine("ASR_PARTIAL_MS_BY_ENGINE", s.apply("ASR_PARTIAL_MS_BY_ENGINE", "")),
+        nonNegative("JOB_START_WAIT_WARN_SEC", i.applyAsInt("JOB_START_WAIT_WARN_SEC", 5)),
+        agreementThreshold(s.apply("AGREEMENT_LOW_THRESHOLD", "0.5")));
+  }
+
+  /** 一致度は double で計算するので、float に丸めると境界の値が誤って低一致になる。 */
+  private static double agreementThreshold(String text) {
+    double v;
+    try { v = Double.parseDouble(text.trim()); }
+    catch (NumberFormatException e) { throw new NumberFormatException("AGREEMENT_LOW_THRESHOLD must be a number: " + text); }
+    if (!Double.isFinite(v) || v < 0 || v > 1) throw new IllegalArgumentException("AGREEMENT_LOW_THRESHOLD must be a finite number in [0, 1]: " + v);
+    return v;
   }
 
   private static int nonNegative(String key, int v) {

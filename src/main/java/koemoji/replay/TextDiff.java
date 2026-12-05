@@ -34,4 +34,16 @@ public final class TextDiff {
     int longest = Math.max(length(a), length(b));
     return longest == 0 ? 0 : (double) distance(a, b) / longest;
   }
+
+  /** 正規化した出力の、全ペアの一致度 (1 - disagreement) の平均。2 件以上が要る。 */
+  public static double agreement(java.util.Collection<String> texts) {
+    if (texts.size() < 2) throw new IllegalArgumentException("agreement needs at least 2 texts: " + texts.size());
+    var normalized = texts.stream().map(TextDiff::normalize).toList();
+    double sum = 0;
+    int pairs = 0;
+    for (int i = 0; i < normalized.size(); i++)
+      for (int j = i + 1; j < normalized.size(); j++, pairs++)
+        sum += 1 - disagreement(normalized.get(i), normalized.get(j));
+    return sum / pairs;
+  }
 }

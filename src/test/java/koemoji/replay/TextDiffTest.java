@@ -5,6 +5,24 @@ import static org.junit.jupiter.api.Assertions.*;
 import org.junit.jupiter.api.Test;
 
 class TextDiffTest {
+  @Test void agreementIsOneForIdenticalAndEmptyTextsAndZeroForEmptyAgainstText() {
+    assertEquals(1.0, TextDiff.agreement(java.util.List.of("こんにちは", "こんにちは")));
+    assertEquals(1.0, TextDiff.agreement(java.util.List.of("こんにちは、", "こんにちは!")));
+    assertEquals(1.0, TextDiff.agreement(java.util.List.of("", "")));
+    assertEquals(0.0, TextDiff.agreement(java.util.List.of("", "こんにちは")));
+    assertEquals(0.0, TextDiff.agreement(java.util.List.of("あいう", "えおか")));
+  }
+
+  @Test void agreementOfThreeTextsAveragesEveryPair() {
+    // abcd と abcx は 0.75、abcd と zzzz は 0、abcx と zzzz は 0 なので平均は 0.25
+    assertEquals(0.25, TextDiff.agreement(java.util.List.of("abcd", "abcx", "zzzz")), 1e-12);
+  }
+
+  @Test void agreementNeedsAtLeastTwoTexts() {
+    assertEquals("agreement needs at least 2 texts: 1",
+        assertThrows(IllegalArgumentException.class, () -> TextDiff.agreement(java.util.List.of("a"))).getMessage());
+  }
+
   @Test void normalizeUnifiesWidthAndCase() {
     assertEquals("abc123", TextDiff.normalize("ＡＢＣ１２３"));
   }

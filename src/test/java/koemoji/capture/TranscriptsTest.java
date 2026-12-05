@@ -116,6 +116,32 @@ class TranscriptsTest {
     t.apply();
   }
 
+  private java.util.List<String> quality() throws Exception {
+    var out = new ArrayList<String>();
+    try (var c = DriverManager.getConnection("jdbc:sqlite:" + queueDb); var st = c.createStatement();
+         var r = st.executeQuery("SELECT utterance_id || ':' || agreement || ':' || low_agreement || ':' || engines FROM utterance_quality")) {
+      while (r.next()) out.add(r.getString(1));
+    }
+    return out;
+  }
+
+  @Test void agreementIsSavedOnceAfterTheLastEnginesFinalEvenWhenFinalsArriveInSeparateTicks() throws Exception {
+    start("a,b");
+    resultFor("u1", "a", 1, true, "こんにちは");
+    assertEquals(java.util.List.of(), quality());
+    resultFor("u1", "b", 1, true, "こんばんは");
+    assertEquals(java.util.List.of("u1:0.6:0:2"), quality());
+    t.apply();
+    assertEquals(java.util.List.of("u1:0.6:0:2"), quality());
+  }
+
+  @Test void partialsAloneNeverSaveAnAgreement() throws Exception {
+    start("a,b");
+    resultFor("u1", "a", 1, false, "こんにちは");
+    resultFor("u1", "b", 1, false, "こんにちは");
+    assertEquals(java.util.List.of(), quality());
+  }
+
   @Test void displayNamesCannotInjectMarkdown() {
     String e = Transcripts.escapeName("[Admin](https://evil.example) # x");
     assertFalse(e.contains("[Admin]("));

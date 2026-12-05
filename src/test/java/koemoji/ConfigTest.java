@@ -37,6 +37,27 @@ class ConfigTest {
         assertThrows(NumberFormatException.class, () -> of(Map.of("HEALTH_MAX_QUEUE_AGE_SEC", "abc"))).getMessage());
   }
 
+  @Test void jobStartWaitWarnDefaultsToFiveSecondsAndAcceptsZeroToDisable() {
+    assertEquals(5, of(Map.of()).jobStartWaitWarnSec());
+    assertEquals(12, of(Map.of("JOB_START_WAIT_WARN_SEC", "12")).jobStartWaitWarnSec());
+    assertEquals(0, of(Map.of("JOB_START_WAIT_WARN_SEC", "0")).jobStartWaitWarnSec());
+    assertEquals("JOB_START_WAIT_WARN_SEC must be >= 0: -1",
+        assertThrows(IllegalArgumentException.class, () -> of(Map.of("JOB_START_WAIT_WARN_SEC", "-1"))).getMessage());
+    assertEquals("JOB_START_WAIT_WARN_SEC must be an integer: x",
+        assertThrows(NumberFormatException.class, () -> of(Map.of("JOB_START_WAIT_WARN_SEC", "x"))).getMessage());
+  }
+
+  @Test void agreementLowThresholdDefaultsToHalfAndRejectsValuesOutsideItsRange() {
+    assertEquals(0.5, of(Map.of()).agreementLowThreshold());
+    assertEquals(0.8, of(Map.of("AGREEMENT_LOW_THRESHOLD", "0.8")).agreementLowThreshold());
+    assertEquals("AGREEMENT_LOW_THRESHOLD must be a number: x",
+        assertThrows(NumberFormatException.class, () -> of(Map.of("AGREEMENT_LOW_THRESHOLD", "x"))).getMessage());
+    for (String v : new String[] {"-0.1", "1.5", "NaN", "Infinity"}) {
+      var e = assertThrows(IllegalArgumentException.class, () -> of(Map.of("AGREEMENT_LOW_THRESHOLD", v)));
+      assertEquals("AGREEMENT_LOW_THRESHOLD must be a finite number in [0, 1]: " + Double.parseDouble(v), e.getMessage());
+    }
+  }
+
   @Test void vadSilenceThresholdCanBeOverridden() {
     assertEquals(700, of(Map.of("VAD_END_SILENCE_MS", "700")).vadEndSilenceMs());
     assertEquals(450, of(Map.of("MIN_UTTERANCE_MS", "450")).minUtteranceMs());

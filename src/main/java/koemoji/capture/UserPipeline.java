@@ -42,6 +42,7 @@ public final class UserPipeline implements Closeable {
 
   private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(UserPipeline.class);
   private final String name;
+  private final Long userId;
   private float maxProb;
   private int winCount;
   private int speechRun, silenceRun;
@@ -69,8 +70,8 @@ public final class UserPipeline implements Closeable {
     this(c, db, name, onUtterance, silero(c));
   }
 
-  static UserPipeline withUtteranceStartTime(Config c, Db db, String name, BiConsumer<String, Long> onUtterance) {
-    return new UserPipeline(c, db, name, onUtterance, silero(c), System::currentTimeMillis);
+  static UserPipeline withUtteranceStartTime(Config c, Db db, String name, long userId, BiConsumer<String, Long> onUtterance) {
+    return new UserPipeline(c, db, name, userId, onUtterance, silero(c), System::currentTimeMillis);
   }
 
   UserPipeline(Config c, Db db, String name, Consumer<String> onUtterance, VadDetector vad) {
@@ -78,11 +79,15 @@ public final class UserPipeline implements Closeable {
   }
 
   UserPipeline(Config c, Db db, String name, Consumer<String> onUtterance, VadDetector vad, LongSupplier clock) {
-    this(c, db, name, (id, startedAtMs) -> onUtterance.accept(id), vad, clock);
+    this(c, db, name, null, (id, startedAtMs) -> onUtterance.accept(id), vad, clock);
   }
 
-  private UserPipeline(Config c, Db db, String name, BiConsumer<String, Long> onUtterance, VadDetector vad, LongSupplier clock) {
-    this.name = name; this.c = c; this.db = db; this.onUtterance = onUtterance;
+  UserPipeline(Config c, Db db, String name, long userId, Consumer<String> onUtterance, VadDetector vad, LongSupplier clock) {
+    this(c, db, name, userId, (id, startedAtMs) -> onUtterance.accept(id), vad, clock);
+  }
+
+  private UserPipeline(Config c, Db db, String name, Long userId, BiConsumer<String, Long> onUtterance, VadDetector vad, LongSupplier clock) {
+    this.name = name; this.userId = userId; this.c = c; this.db = db; this.onUtterance = onUtterance;
     this.vad = vad; this.clock = clock;
   }
 
@@ -201,7 +206,7 @@ public final class UserPipeline implements Closeable {
   private void enqueueAll(boolean fin) {
     if (fin) log.info("utterance {} user {} audio_ms={} est_lost_ms={}", utt, name, bytes / 32, driftMs);
     int revision = nextRevision();
-    for (String e : c.engines()) db.enqueue(utt, revision, fin, path.toString(), bytes, e);
+    for (String e : c.engines()) db.enqueue(utt, revision, fin, path.toString(), bytes, e, userId);
   }
 
   private int nextRevision() {
@@ -228,7 +233,7 @@ public final class UserPipeline implements Closeable {
         flushed = true;
       }
       state.at = now; state.bytes = bytes;
-      db.enqueue(utt, nextRevision(), false, path.toString(), bytes, e);
+      db.enqueue(utt, nextRevision(), false, path.toString(), bytes, e, userId);
     }
   }
 
