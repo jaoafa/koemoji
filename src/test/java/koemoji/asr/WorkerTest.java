@@ -22,6 +22,12 @@ class WorkerTest {
     for (int i = 0; i < actual.length; i++) assertEquals(expected, actual[i], TOLERANCE, "sample " + i);
   }
 
+  @Test void slowStartNeedsAWaitStrictlyAboveTheThresholdAndIsOffAtZero() {
+    assertFalse(Worker.slowStart(5_000, 5));
+    assertTrue(Worker.slowStart(5_001, 5));
+    assertFalse(Worker.slowStart(1_000_000, 0));
+  }
+
   @Test void padAddsSilenceToBothEndsAtSixteenSamplesPerMs() {
     float[] out = Worker.pad(new float[] {1f, 2f}, 2);
     assertEquals(2 + 2 * 32, out.length);

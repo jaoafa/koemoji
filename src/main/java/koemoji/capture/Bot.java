@@ -261,7 +261,7 @@ public final class Bot extends ListenerAdapter {
       if (user.isBot() && !c.includeBots()) return;
       long uid = user.getIdLong();
       usernames.computeIfAbsent(uid, k -> user.getName());
-      users.computeIfAbsent(uid, k -> UserPipeline.withUtteranceStartTime(c, db, usernames.get(uid),
+      users.computeIfAbsent(uid, k -> UserPipeline.withUtteranceStartTime(c, db, usernames.get(uid), uid,
           (id, startedAtMs) -> transcripts.register(id, guild.getIdLong(), uid, startedAtMs, usernames.get(uid))))
           .accept(ua.getAudioData(1.0));
     }

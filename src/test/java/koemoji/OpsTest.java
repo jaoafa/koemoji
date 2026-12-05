@@ -96,6 +96,24 @@ class OpsTest {
     assertEquals(0.0, metricValue(outside, "koemoji_jobs_failed_5m{engine=\"sensevoice\"}"));
   }
 
+  @Test void metricsCountJobsThatStartedLateAndOmitTheSeriesWhenTheThresholdIsZero() throws Exception {
+    var c = config(java.util.Map.of("MODE", "capture"));
+    var db = new Db(c);
+    long now = System.currentTimeMillis();
+    db.enqueue("u1", 1, true, "/x", 10, "sensevoice");
+    try (var conn = java.sql.DriverManager.getConnection("jdbc:sqlite:" + c.queueDb()); var s = conn.createStatement()) {
+      s.executeUpdate("UPDATE jobs SET created_at=" + (now - 9_000) + ", next_run_at=" + (now - 9_000));
+    }
+    db.claim("w", "sensevoice").orElseThrow();
+    var engines = List.of("sensevoice", "reazon-ja");
+    String body = Ops.metrics(db, engines, now + 1_000, 5);
+    assertTrue(body.contains("# TYPE koemoji_jobs_slow_start_5m gauge\n"));
+    assertEquals(1.0, metricValue(body, "koemoji_jobs_slow_start_5m{engine=\"sensevoice\"}"));
+    assertEquals(0.0, metricValue(body, "koemoji_jobs_slow_start_5m{engine=\"reazon-ja\"}"));
+    assertEquals(0.0, metricValue(Ops.metrics(db, engines, now + 1_000, 30), "koemoji_jobs_slow_start_5m{engine=\"sensevoice\"}"));
+    assertFalse(Ops.metrics(db, engines, now + 1_000, 0).contains("slow_start"));
+  }
+
   @Test void healthIgnoresQueueAgeInCaptureOnlyProcesses() throws Exception {
     var c = config(java.util.Map.of("MODE", "capture", "HEALTH_MAX_QUEUE_AGE_SEC", "1"));
     var db = new Db(c);

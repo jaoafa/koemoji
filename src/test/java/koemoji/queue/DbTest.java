@@ -497,4 +497,129 @@ class DbTest {
     assertTrue(db.claim("w", "e").isEmpty());
     assertEquals("failed", db.pollDone().get(0).status());
   }
+
+  private java.util.List<String> userIds() throws Exception {
+    var out = new java.util.ArrayList<String>();
+    try (var c = DriverManager.getConnection("jdbc:sqlite:" + queueDb); var st = c.createStatement();
+         var r = st.executeQuery("SELECT utterance_id || '=' || COALESCE(user_id, 'null') FROM jobs ORDER BY job_id")) {
+      while (r.next()) out.add(r.getString(1));
+    }
+    return out;
+  }
+
+  private void sql(String statement) throws Exception {
+    try (var c = DriverManager.getConnection("jdbc:sqlite:" + queueDb); var st = c.createStatement()) { st.executeUpdate(statement); }
+  }
+
+  @Test void claimReportsHowLongTheJobWasRunnable() throws Exception {
+    long now = System.currentTimeMillis();
+    enqueue("u1", 1, true, "e");
+    sql("UPDATE jobs SET created_at=" + (now - 8_000) + ", next_run_at=" + (now - 8_000));
+    long waited = db.claim("w", "e").orElseThrow().waitedMs();
+    assertTrue(waited >= 8_000 && waited < 13_000, "waited=" + waited);
+  }
+
+  @Test void backoffBeforeARetryIsNotCountedAsWaiting() throws Exception {
+    long now = System.currentTimeMillis();
+    enqueue("u1", 1, true, "e");
+    sql("UPDATE jobs SET created_at=" + (now - 60_000) + ", next_run_at=" + (now - 3_000));
+    long waited = db.claim("w", "e").orElseThrow().waitedMs();
+    assertTrue(waited >= 3_000 && waited < 8_000, "waited=" + waited);
+  }
+
+  @Test void slowStartedSinceCountsOnlyJobsThatStartedAfterWaitingLongerThanTheThreshold() throws Exception {
+    long now = System.currentTimeMillis();
+    enqueue("slow", 1, true, "e");
+    enqueue("quick", 1, true, "e");
+    enqueue("queued", 1, true, "e");
+    sql("UPDATE jobs SET created_at=" + (now - 10_000) + ", next_run_at=" + (now - 10_000) + " WHERE utterance_id='slow'");
+    sql("UPDATE jobs SET created_at=" + (now - 20_000) + ", next_run_at=" + (now - 20_000) + " WHERE utterance_id='queued'");
+    assertEquals("slow", dbClaimUtterance());
+    assertEquals("quick", dbClaimUtterance());
+    assertEquals(Map.of("e", 1L), db.slowStartedSince(0, 5_000));
+    assertEquals(Map.of(), db.slowStartedSince(0, 60_000));
+    assertEquals(Map.of(), db.slowStartedSince(now + 60_000, 5_000));
+  }
+
+  private String dbClaimUtterance() {
+    return db.claim("w", "e").orElseThrow().utteranceId();
+  }
+
+  private void finish(String utt, String engine, String text) {
+    enqueue(utt, 1, true, engine);
+    db.complete(db.claim("w", engine).orElseThrow().id(), "w", text);
+  }
+
+  private java.util.List<String> quality() throws Exception {
+    var out = new java.util.ArrayList<String>();
+    try (var c = DriverManager.getConnection("jdbc:sqlite:" + queueDb); var st = c.createStatement();
+         var r = st.executeQuery("SELECT utterance_id || ':' || agreement || ':' || low_agreement || ':' || engines FROM utterance_quality")) {
+      while (r.next()) out.add(r.getString(1));
+    }
+    return out;
+  }
+
+  @Test void agreementIsRecordedOnlyOnceEveryFinalHasSettledAndAtLeastTwoCompleted() throws Exception {
+    finish("u1", "a", "こんにちは");
+    assertTrue(db.recordAgreement("u1", 0.5).isEmpty());
+    enqueue("u1", 1, true, "b");
+    assertTrue(db.recordAgreement("u1", 0.5).isEmpty(), "b's final is still queued");
+    db.complete(db.claim("w", "b").orElseThrow().id(), "w", "こんにちは");
+    assertEquals(1.0, db.recordAgreement("u1", 0.5).orElseThrow());
+    assertEquals(java.util.List.of("u1:1.0:0:2"), quality());
+    assertEquals(1.0, db.recordAgreement("u1", 0.5).orElseThrow());
+    assertEquals(java.util.List.of("u1:1.0:0:2"), quality());
+  }
+
+  @Test void agreementBelowTheThresholdIsFlaggedAndFailedFinalsAreNotCounted() throws Exception {
+    finish("u1", "a", "あいう");
+    finish("u1", "b", "えおか");
+    enqueue("u1", 1, true, "c");
+    db.fail(db.claim("w", "c").orElseThrow(), "w", "boom", 0, 0);
+    assertEquals(0.0, db.recordAgreement("u1", 0.5).orElseThrow());
+    assertEquals(java.util.List.of("u1:0.0:1:2"), quality());
+  }
+
+  @Test void agreementEqualToTheThresholdIsNotFlagged() throws Exception {
+    finish("u1", "a", "あいうえお");
+    finish("u1", "b", "あいうえか");
+    assertEquals(0.8, db.recordAgreement("u1", Double.parseDouble("0.8")).orElseThrow());
+    assertEquals(java.util.List.of("u1:0.8:0:2"), quality());
+  }
+
+  @Test void agreementIsNotRecordedWhenOnlyOneFinalCompleted() throws Exception {
+    finish("u1", "a", "あいう");
+    enqueue("u1", 1, true, "b");
+    db.fail(db.claim("w", "b").orElseThrow(), "w", "boom", 0, 0);
+    assertTrue(db.recordAgreement("u1", 0.5).isEmpty());
+    assertEquals(java.util.List.of(), quality());
+  }
+
+  @Test void deletingAnUtteranceAlsoDeletesItsAgreement() throws Exception {
+    finish("u1", "a", "あ");
+    finish("u1", "b", "あ");
+    finish("u2", "a", "い");
+    finish("u2", "b", "い");
+    db.recordAgreement("u1", 0.5);
+    db.recordAgreement("u2", 0.5);
+    db.deleteUtterance("u1");
+    assertEquals(java.util.List.of("u2:1.0:0:2"), quality());
+  }
+
+  @Test void enqueueStoresTheSpeakerAndTheShortFormLeavesItNull() throws Exception {
+    db.enqueue("u1", 1, true, "/x/u1", 100, "e", 42L);
+    db.enqueue("u2", 1, true, "/x/u2", 100, "e");
+    assertEquals(java.util.List.of("u1=42", "u2=null"), userIds());
+  }
+
+  @Test void userIdColumnIsAddedToAnOlderDatabaseOnce() throws Exception {
+    try (var c = DriverManager.getConnection("jdbc:sqlite:" + queueDb); var st = c.createStatement()) {
+      st.execute("ALTER TABLE jobs DROP COLUMN user_id");
+      st.execute("DELETE FROM schema_migrations WHERE name='jobs_user_id_v1'");
+    }
+    var reopened = new Db(cfg);
+    reopened.enqueue("u1", 1, true, "/x/u1", 100, "e", 7L);
+    new Db(cfg);
+    assertEquals(java.util.List.of("u1=7"), userIds());
+  }
 }

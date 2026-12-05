@@ -46,7 +46,7 @@ final class Ops {
     });
     server.createContext("/metrics", ex -> {
       String body;
-      try { body = metrics(db, c.engines(), nowMs.getAsLong()); }
+      try { body = metrics(db, c.engines(), nowMs.getAsLong(), c.jobStartWaitWarnSec()); }
       catch (RuntimeException e) {  // JDK のサーバーは、これを TRACE でログに出して接続を切るだけになる
         log.warn("metrics failed", e);
         reply(ex, 503, "metrics unavailable\n");
@@ -129,6 +129,11 @@ final class Ops {
   }
 
   static String metrics(Db db, Collection<String> engines, long nowMs) {
+    return metrics(db, engines, nowMs, 0);
+  }
+
+  /** slowStartThresholdSec が 0 以下のときは、開始の遅れたジョブの系列を出さない。 */
+  static String metrics(Db db, Collection<String> engines, long nowMs, int slowStartThresholdSec) {
     var sb = new StringBuilder();
     sb.append("# TYPE koemoji_jobs gauge\n");
     db.counts().forEach((k, n) -> {
@@ -154,6 +159,12 @@ final class Ops {
     sb.append("# TYPE koemoji_jobs_failed_5m gauge\n");
     for (String e : all)
       sb.append("koemoji_jobs_failed_5m{engine=\"").append(e).append("\"} ").append(failed.getOrDefault(e, 0L)).append('\n');
+    if (slowStartThresholdSec > 0) {
+      var slow = db.slowStartedSince(nowMs - FAILED_WINDOW_MS, slowStartThresholdSec * 1000L);
+      sb.append("# TYPE koemoji_jobs_slow_start_5m gauge\n");
+      for (String e : all)
+        sb.append("koemoji_jobs_slow_start_5m{engine=\"").append(e).append("\"} ").append(slow.getOrDefault(e, 0L)).append('\n');
+    }
     return sb.toString();
   }
 

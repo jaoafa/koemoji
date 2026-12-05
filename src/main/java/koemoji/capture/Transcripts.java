@@ -108,6 +108,7 @@ final class Transcripts {
     var groups = new LinkedHashMap<String, List<Db.Done>>();
     for (var d : done) groups.computeIfAbsent(d.utteranceId() + "|" + d.engine(), k -> new ArrayList<>()).add(d);
     var consumed = new ArrayList<Long>();
+    var finalized = new LinkedHashSet<String>();
     groups.forEach((key, list) -> {
       String id = list.get(0).utteranceId(), engine = list.get(0).engine();
       Utt u = utts.get(id);
@@ -123,6 +124,7 @@ final class Transcripts {
       Db.Done best = list.stream().filter(Db.Done::isFinal).findFirst()
           .orElseGet(() -> list.stream().max(Comparator.comparingInt(Db.Done::revision)).get());
       list.forEach(d -> consumed.add(d.id()));
+      if (best.isFinal()) finalized.add(id);
       if (best.revision() <= m.appliedRev) return;
       if (best.status().equals("failed")) {
         if (best.isFinal()) failFinal(id, u, engine, m, best.createdAt());
@@ -132,6 +134,18 @@ final class Transcripts {
       show(id, u, engine, m, best);
     });
     db.markApplied(consumed);
+    finalized.forEach(this::recordAgreement);
+  }
+
+  /** 保存の失敗で、投稿の処理を止めない。 */
+  private void recordAgreement(String id) {
+    try {
+      double threshold = c.agreementLowThreshold();
+      db.recordAgreement(id, threshold).ifPresent(value -> log.info("utterance {} agreement={} low={}", id,
+          String.format(Locale.ROOT, "%.3f", value), value < threshold));
+    } catch (RuntimeException e) {
+      log.warn("could not record agreement for utterance {}", id, e);
+    }
   }
 
   private void settle(String id, Utt u) { if (u.remaining.decrementAndGet() <= 0) utts.remove(id); }

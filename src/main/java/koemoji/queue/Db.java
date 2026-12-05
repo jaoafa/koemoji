@@ -14,7 +14,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class Db {
   private static final String DEFAULT_ENGINE = "";
 
-  public record Job(long id, String utteranceId, int revision, boolean isFinal, String audioPath, long snapshotBytes, int retryCount) {}
+  /** waitedMs は、ジョブが実行可能になってから (再試行のバックオフが明けてから) worker が取得するまでの時間。 */
+  public record Job(long id, String utteranceId, int revision, boolean isFinal, String audioPath, long snapshotBytes, int retryCount, long waitedMs) {}
   public record Done(long id, String utteranceId, String engine, int revision, boolean isFinal, String status, String text,
       double logProbabilitySum, int scoredTokenCount, long createdAt) {}
 
@@ -97,6 +98,26 @@ public final class Db {
             }
           }
         }
+      }
+      try (var check = c.prepareStatement("SELECT 1 FROM schema_migrations WHERE name=?")) {
+        check.setString(1, "jobs_user_id_v1");
+        try (var r = check.executeQuery()) {
+          if (!r.next()) {
+            try (Statement s = c.createStatement()) {
+              s.executeUpdate("ALTER TABLE jobs ADD COLUMN user_id INTEGER");
+            }
+            try (var mark = c.prepareStatement("INSERT INTO schema_migrations(name) VALUES(?)")) {
+              mark.setString(1, "jobs_user_id_v1");
+              mark.executeUpdate();
+            }
+          }
+        }
+      }
+      try (Statement s = c.createStatement()) {
+        s.execute("""
+            CREATE TABLE IF NOT EXISTS utterance_quality(
+              utterance_id TEXT PRIMARY KEY, agreement REAL NOT NULL, low_agreement INTEGER NOT NULL,
+              engines INTEGER NOT NULL, computed_at INTEGER NOT NULL)""");
       }
       c.commit();
       return null;
@@ -213,6 +234,11 @@ public final class Db {
 
   /** 同じ発話・エンジンのキュー済み partial は、より新しいジョブで置き換える。final は捨てない。 */
   public void enqueue(String utt, int rev, boolean fin, String path, long bytes, String engine) {
+    enqueue(utt, rev, fin, path, bytes, engine, null);
+  }
+
+  /** userId は発話した Discord ユーザーの ID。不明なとき (replay など) は null。 */
+  public void enqueue(String utt, int rev, boolean fin, String path, long bytes, String engine, Long userId) {
     txRetryingBusy("enqueue", c -> {
       c.setAutoCommit(false);
       long now = System.currentTimeMillis();
@@ -221,10 +247,11 @@ public final class Db {
         u.setString(1, utt); u.setString(2, engine); u.executeUpdate();
       }
       try (var i = c.prepareStatement("""
-          INSERT INTO jobs(utterance_id,revision,is_final,audio_path,snapshot_bytes,engine,status,next_run_at,created_at)
-          VALUES(?,?,?,?,?,?,'queued',?,?)""")) {
+          INSERT INTO jobs(utterance_id,revision,is_final,audio_path,snapshot_bytes,engine,status,next_run_at,created_at,user_id)
+          VALUES(?,?,?,?,?,?,'queued',?,?,?)""")) {
         i.setString(1, utt); i.setInt(2, rev); i.setInt(3, fin ? 1 : 0); i.setString(4, path);
         i.setLong(5, bytes); i.setString(6, engine); i.setLong(7, now); i.setLong(8, now);
+        if (userId == null) i.setNull(9, Types.INTEGER); else i.setLong(9, userId);
         i.executeUpdate();
       }
       c.commit();
@@ -247,11 +274,11 @@ public final class Db {
           UPDATE jobs SET status='processing', worker_id=?, started_at=? WHERE job_id=(
             SELECT job_id FROM jobs WHERE status='queued' AND engine=? AND next_run_at<=?
             ORDER BY is_final DESC, CASE WHEN is_final=1 THEN job_id ELSE -job_id END LIMIT 1)
-          RETURNING job_id, utterance_id, revision, is_final, audio_path, snapshot_bytes, retry_count""")) {
+          RETURNING job_id, utterance_id, revision, is_final, audio_path, snapshot_bytes, retry_count, created_at, next_run_at""")) {
         p.setString(1, worker); p.setLong(2, now); p.setString(3, engine); p.setLong(4, now);
         try (var r = p.executeQuery()) {
           return r.next() ? Optional.of(new Job(r.getLong(1), r.getString(2), r.getInt(3), r.getInt(4) == 1,
-              r.getString(5), r.getLong(6), r.getInt(7))) : Optional.empty();
+              r.getString(5), r.getLong(6), r.getInt(7), Math.max(0, now - Math.max(r.getLong(8), r.getLong(9))))) : Optional.empty();
         }
       }
     });
@@ -356,8 +383,42 @@ public final class Db {
 
   public void deleteUtterance(String utt) {
     tx(c -> {
-      try (var p = c.prepareStatement("DELETE FROM jobs WHERE utterance_id=?")) { p.setString(1, utt); p.executeUpdate(); }
+      c.setAutoCommit(false);
+      try (var p = c.prepareStatement("DELETE FROM jobs WHERE utterance_id=?");
+           var q = c.prepareStatement("DELETE FROM utterance_quality WHERE utterance_id=?")) {
+        p.setString(1, utt); p.executeUpdate();
+        q.setString(1, utt); q.executeUpdate();
+      }
+      c.commit();
       return null;
+    });
+  }
+
+  /**
+   * 発話の final がすべて確定し、completed が 2 件以上あるときだけ、出力の平均一致度を保存して返す。
+   * まだ queued / processing の final があるとき、比べる相手がないときは、何も保存せず空を返す。何度呼んでも結果は同じ。
+   */
+  public OptionalDouble recordAgreement(String utt, double lowThreshold) {
+    return txRetryingBusy("recordAgreement", c -> {
+      var texts = new ArrayList<String>();
+      try (var p = c.prepareStatement("SELECT status, text FROM jobs WHERE utterance_id=? AND is_final=1")) {
+        p.setString(1, utt);
+        try (var r = p.executeQuery()) {
+          while (r.next()) {
+            String status = r.getString(1);
+            if (status.equals("queued") || status.equals("processing")) return OptionalDouble.empty();
+            if (status.equals("completed")) texts.add(r.getString(2) == null ? "" : r.getString(2));
+          }
+        }
+      }
+      if (texts.size() < 2) return OptionalDouble.empty();
+      double agreement = koemoji.replay.TextDiff.agreement(texts);
+      try (var p = c.prepareStatement("INSERT OR REPLACE INTO utterance_quality(utterance_id, agreement, low_agreement, engines, computed_at) VALUES(?,?,?,?,?)")) {
+        p.setString(1, utt); p.setDouble(2, agreement); p.setInt(3, agreement < lowThreshold ? 1 : 0);
+        p.setInt(4, texts.size()); p.setLong(5, System.currentTimeMillis());
+        p.executeUpdate();
+      }
+      return OptionalDouble.of(agreement);
     });
   }
 
@@ -389,6 +450,21 @@ public final class Db {
       var out = new TreeMap<String, Long>();
       try (var p = c.prepareStatement("SELECT engine, COUNT(*) FROM jobs WHERE status='failed' AND completed_at>=? GROUP BY engine")) {
         p.setLong(1, sinceMs);
+        try (var r = p.executeQuery()) {
+          while (r.next()) out.put(r.getString(1), r.getLong(2));
+        }
+      }
+      return out;
+    });
+  }
+
+  /** エンジンごとの、sinceMs 以降に開始したジョブのうち、実行可能になってから thresholdMs を超えて待ったものの数。該当が無いエンジンは含まれない。 */
+  public Map<String, Long> slowStartedSince(long sinceMs, long thresholdMs) {
+    return tx(c -> {
+      var out = new TreeMap<String, Long>();
+      try (var p = c.prepareStatement(
+          "SELECT engine, COUNT(*) FROM jobs WHERE started_at>=? AND started_at - MAX(created_at, next_run_at) > ? GROUP BY engine")) {
+        p.setLong(1, sinceMs); p.setLong(2, thresholdMs);
         try (var r = p.executeQuery()) {
           while (r.next()) out.put(r.getString(1), r.getLong(2));
         }

@@ -66,6 +66,7 @@ public final class Worker {
           var job = db.claim(id, engineName);
           if (job.isEmpty()) { Thread.sleep(100); continue; }
           activeJobs.incrementAndGet();
+          warnIfSlowStart(c, engineName, job.get());
           try { run(c, db, id, engine, engineName, job.get()); }
           finally { activeJobs.decrementAndGet(); }
           backoff = 1000;
@@ -87,6 +88,16 @@ public final class Worker {
     } finally {
       if (up) alive.decrementAndGet();
     }
+  }
+
+  static boolean slowStart(long waitedMs, int thresholdSec) {
+    return thresholdSec > 0 && waitedMs > thresholdSec * 1000L;
+  }
+
+  private static void warnIfSlowStart(Config c, String engineName, Db.Job j) {
+    if (slowStart(j.waitedMs(), c.jobStartWaitWarnSec()))
+      log.warn("job {} engine {} utterance {} waited {} ms before start (> {} s)", j.id(), engineName, j.utteranceId(),
+          j.waitedMs(), c.jobStartWaitWarnSec());
   }
 
   private static void run(Config c, Db db, String id, AsrEngine engine, String engineName, Db.Job j) {
