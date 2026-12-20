@@ -1,4 +1,4 @@
-FROM maven:3.10.2-eclipse-temurin-25@sha256:fdb6138e3d3600784c9e5f540d34d89c5c7c6074f80f611abd2c6025d9b81ef7 AS build
+FROM maven:3.10.3-eclipse-temurin-25@sha256:76d19431f9ac48f100fc7b0ba10590c643816dfbe302edc8edeca954c4772cbd AS build
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake git \
