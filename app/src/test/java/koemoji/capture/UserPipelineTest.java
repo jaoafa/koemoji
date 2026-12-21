@@ -3,27 +3,25 @@ package koemoji.capture;
 import static org.junit.jupiter.api.Assertions.*;
 
 import koemoji.Config;
+import koemoji.ModelFixtures;
 import koemoji.queue.Db;
 import java.nio.ByteBuffer;
-import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-/** VAD とジョブの登録だけを確かめる(ASR は使わない)。data/models に Silero のモデルと音声入りの wav が必要。 */
+/** VAD とジョブの登録だけを確かめる(ASR は使わない)。Silero のモデルと、sensevoice のアーカイブの日本語の wav が必要。 */
 class UserPipelineTest {
-  static final Path WAV = Path.of("data/models/test_silero_vad.wav");
   Db db;
   UserPipeline p;
   final List<String> utts = new ArrayList<>();
 
   @BeforeEach void setUp() throws Exception {
-    Assumptions.assumeTrue(Files.exists(WAV) && Files.exists(Path.of("data/models/silero_vad.onnx")), "models not downloaded");
+    ModelFixtures.vad();
     var tmp = Files.createTempDirectory("cwup");
     var env = Map.of("AUDIO_DIR", tmp.resolve("audio").toString(), "QUEUE_DB", tmp.resolve("q.db").toString(), "ASR_ENGINES", "a,b");
     var c = Config.of(env::get);
@@ -45,11 +43,7 @@ class UserPipelineTest {
   }
 
   private static short[] wav() throws Exception {
-    byte[] b = Files.readAllBytes(WAV);
-    var s = ByteBuffer.wrap(b, 44, b.length - 44).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer();
-    short[] out = new short[s.remaining()];
-    s.get(out);
-    return out;
+    return ModelFixtures.jaWav();
   }
 
   @Test void silenceStartsNoUtterance() throws Exception {

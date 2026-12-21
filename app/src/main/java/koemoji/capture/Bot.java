@@ -114,15 +114,14 @@ public final class Bot extends ListenerAdapter {
         var opt = e.getOption("channel");
         var selected = opt != null ? opt.getAsChannel() : e.getGuildChannel();
         var bot = g.getSelfMember();
+        var engine = e.getOption("engine");
         if (!(selected instanceof GuildMessageChannel channel)
-            || !canRegisterChannel(g.getIdLong(), channel.getGuild().getIdLong(),
+            || !tryRegister(db, g.getIdLong(), channel.getIdLong(), channel.getGuild().getIdLong(),
                 bot.hasPermission(channel, Permission.VIEW_CHANNEL),
-                bot.hasPermission(channel, Permission.MESSAGE_SEND))) {
+                bot.hasPermission(channel, Permission.MESSAGE_SEND), engine == null ? null : engine.getAsString())) {
           e.reply("The bot must be able to view and send messages in that text channel.").setEphemeral(true).queue();
           return;
         }
-        var engine = e.getOption("engine");
-        registerRoute(g, channel, engine == null ? null : engine.getAsString());
         String target = engine == null ? "the default destination" : "engine `" + engine.getAsString() + "`";
         e.reply("Registered " + target + " for <#" + channel.getId() + ">; the bot now joins voice channels automatically.").queue();
       }
@@ -155,9 +154,16 @@ public final class Bot extends ListenerAdapter {
   }
 
   /** /register と E2E の起動時の登録が共有する。engine が null なら既定の投稿先。 */
-  private void registerRoute(Guild g, GuildMessageChannel channel, String engine) {
-    if (engine == null) db.register(g.getIdLong(), channel.getIdLong());
-    else db.register(g.getIdLong(), engine, channel.getIdLong());
+  private static void registerRoute(Db db, long guildId, long channelId, String engine) {
+    if (engine == null) db.register(guildId, channelId);
+    else db.register(guildId, engine, channelId);
+  }
+
+  /** /register の判定と登録。投稿先として使えないチャンネルでは何も登録せず false を返す。 */
+  static boolean tryRegister(Db db, long guildId, long channelId, long channelGuildId, boolean canView, boolean canSend, String engine) {
+    if (!canRegisterChannel(guildId, channelGuildId, canView, canSend)) return false;
+    registerRoute(db, guildId, channelId, engine);
+    return true;
   }
 
   /** /unregister と E2E の終了時の登録解除が共有する。投稿先が 1 つも残らなければ退出する。 */
@@ -248,7 +254,7 @@ public final class Bot extends ListenerAdapter {
       texts.put(engine, text);
     });
     texts.forEach((engine, text) -> {
-      registerRoute(g, text, engine);
+      registerRoute(db, g.getIdLong(), text.getIdLong(), engine);
       log.info("e2e: registered guild={} engine={} channel={}", g.getId(), engine, text.getId());
     });
     log.info("e2e: joining voice channel={}", voice.getId());

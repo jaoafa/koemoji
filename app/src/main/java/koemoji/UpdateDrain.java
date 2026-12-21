@@ -14,20 +14,25 @@ public final class UpdateDrain {
   public record Status(Phase phase, long pendingJobs, long unappliedResults, long transcriptInflight,
       int activeWorkers, long activePipelines) {}
 
-  private static final long MAX_DRAIN_MS = 60_000;
-  private static final long READY_LEASE_MS = 60_000;
+  private static final long DEFAULT_MS = 60_000;
 
   private final Db db;
   private final Bot bot;
   private final Worker worker;
+  private final long maxDrainMs;
+  private final long readyLeaseMs;
   private final AtomicReference<Phase> phase = new AtomicReference<>(Phase.RUNNING);
   private volatile long drainStartedAt;
   private volatile long readyAt;
 
-  public UpdateDrain(Db db, Bot bot, Worker worker) {
+  public UpdateDrain(Db db, Bot bot, Worker worker) { this(db, bot, worker, DEFAULT_MS, DEFAULT_MS); }
+
+  UpdateDrain(Db db, Bot bot, Worker worker, long maxDrainMs, long readyLeaseMs) {
     this.db = db;
     this.bot = bot;
     this.worker = worker;
+    this.maxDrainMs = maxDrainMs;
+    this.readyLeaseMs = readyLeaseMs;
     Executors.newSingleThreadScheduledExecutor(r -> Thread.ofPlatform().daemon().name("update-drain-lease").unstarted(r))
         .scheduleWithFixedDelay(this::maintain, 1, 1, TimeUnit.SECONDS);
   }
@@ -68,7 +73,7 @@ public final class UpdateDrain {
 
   private void run() {
     while (phase.get() == Phase.DRAINING) {
-      if ((System.nanoTime() - drainStartedAt) / 1_000_000 >= MAX_DRAIN_MS) {
+      if ((System.nanoTime() - drainStartedAt) / 1_000_000 >= maxDrainMs) {
         cancel();
         return;
       }
@@ -91,6 +96,6 @@ public final class UpdateDrain {
   }
 
   public void maintain() {
-    if (phase.get() == Phase.READY && (System.nanoTime() - readyAt) / 1_000_000 >= READY_LEASE_MS) cancel();
+    if (phase.get() == Phase.READY && (System.nanoTime() - readyAt) / 1_000_000 >= readyLeaseMs) cancel();
   }
 }

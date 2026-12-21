@@ -9,6 +9,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.*;
 import java.util.Map;
+import java.util.function.BiFunction;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -32,13 +33,16 @@ public final class Worker {
   public static int alive() { return alive.get(); }
   public static Map<String, long[]> stats() { return stats; }
 
-  public static Worker start(Config c, Db db) {
+  public static Worker start(Config c, Db db) { return start(c, db, AsrEngine::create); }
+
+  /** {@code engines} は、エンジン名と設定から、そのエンジンを作る。テストが偽のエンジンを差し込むための口。 */
+  public static Worker start(Config c, Db db, BiFunction<String, Config, AsrEngine> engines) {
     Worker worker = new Worker();
     String host = System.getenv().getOrDefault("HOSTNAME", "local") + "-" + ProcessHandle.current().pid();
     // エンジンはスレッドを起動する前にここで作る。モデルがない・不正な場合に worker のスレッドが黙って落ちず、起動時にプロセスが失敗して再起動ポリシーが働くようにするため。
     for (int i = 0; i < c.workerEngines().size(); i++) {
       String id = host + "-" + i, name = c.workerEngines().get(i);
-      AsrEngine engine = AsrEngine.create(name, c);
+      AsrEngine engine = engines.apply(name, c);
       Thread.ofPlatform().daemon().name("asr-" + name + "-" + i).start(() -> worker.loop(c, db, id, name, engine));
     }
     var reaper = Executors.newSingleThreadScheduledExecutor(r -> Thread.ofPlatform().daemon().name("reaper").unstarted(r));
@@ -181,7 +185,7 @@ public final class Worker {
     return out;
   }
 
-  private static void reap(Config c, Db db) throws IOException {
+  static void reap(Config c, Db db) throws IOException {
     int n = db.requeueStale(STALE_MS, c.retryMax());
     if (n > 0) log.warn("requeued {} stale jobs", n);
     for (String[] e : db.expired(c.audioTtlMin() * 60_000L, c.failedAudioTtlMin() * 60_000L)) {
