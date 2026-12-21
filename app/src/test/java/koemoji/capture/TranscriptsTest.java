@@ -515,6 +515,34 @@ class TranscriptsTest {
     assertEquals(4, calls.get(0).chars().filter(c -> c == '`').count());
   }
 
+  @Test void cappingNeverSplitsASurrogatePairInTheDefaultFormat() throws Exception {
+    for (int n = 0; n < 2; n++) {
+      start("a");
+      result("a", 1, true, "x".repeat(n) + "\uD842\uDFB7".repeat(3000));
+      String body = calls.get(0).substring("send:".length());
+      assertTrue(body.length() <= 2000);
+      assertTrue(body.endsWith("`"));
+      assertFalse(Character.isHighSurrogate(body.charAt(body.length() - 2)), "n=" + n);
+    }
+  }
+
+  @Test void cappingNeverSplitsASurrogatePairInACustomFormat() throws Exception {
+    for (int n = 0; n < 2; n++) {
+      start("a", "{text}");
+      result("a", 1, true, "x".repeat(n) + "\uD842\uDFB7".repeat(3000));
+      String body = calls.get(0).substring("send:".length());
+      assertTrue(body.length() <= 2000);
+      assertFalse(Character.isHighSurrogate(body.charAt(body.length() - 1)), "n=" + n);
+    }
+  }
+
+  @Test void customFormatEscapesTheTextAsWellAsTheName() throws Exception {
+    start("a", "{user}: {text}");
+    result("a", 1, true, "*bold* [a](http://x) # h");
+    assertEquals(List.of("send:bob: " + Transcripts.escapeName("*bold* [a](http://x) # h")), calls);
+    assertNotEquals("send:bob: *bold* [a](http://x) # h", calls.get(0));
+  }
+
   @Test void failedFinalPostsNothing() {
     db.enqueue("u1", 1, true, "/x", 1, "a");
     db.fail(db.claim("w", "a").get(), "w", "boom", 0, 0);
