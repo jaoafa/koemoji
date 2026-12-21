@@ -56,7 +56,7 @@ Discord 上で、文字起こしを投稿したいテキストチャンネルで
 | `UPDATE_CONTROL_SECRET` | (空) | updater とアプリ間の更新制御 API 認証に使う共有 secret。空の場合は自動更新を無効にします |
 | `MODE` | `all` | `all`、`capture`、`worker` のいずれか。分けるとワーカーだけをスケールできます。両者は `QUEUE_DB` と `AUDIO_DIR` を共有します |
 | `ASR_ENGINES` | `sensevoice` | すべての発話を送るエンジン(カンマ区切り) |
-| `MESSAGE_FORMAT` | `` `{user}`: `{text}` `` | 投稿メッセージの書式。`{user}`、`{text}`、`{engine}` が使えます。同じ投稿先 channel を使う engine が複数あり、書式に `{engine}` が無い場合は先頭に `[engine 名] ` が付きます |
+| `MESSAGE_FORMAT` | `` `{user}`: `{text}` `` | 投稿メッセージの書式。`{user}`、`{text}`、`{engine}` が使えます。既定以外の書式では、`{user}` と `{text}` の Markdown は無効化されて投稿されます(`` `{text}` `` のようにコードスパンで囲むと、エスケープのバックスラッシュが見えます)。同じ投稿先 channel を使う engine が複数あり、書式に `{engine}` が無い場合は先頭に `[engine 名] ` が付きます |
 | `WORKER_ENGINES` | `ASR_ENGINES` と同じ | 1 エントリにつきワーカースレッドを 1 つ起動します。`name:N` で N 個 |
 | `ASR_THREADS` | `4` | ワーカー 1 つあたりの ONNX スレッド数 |
 | `ASR_LANGUAGE` | `ja` | SenseVoice / Whisper への言語ヒント(空なら自動判定) |
@@ -114,7 +114,7 @@ Discord 上で、文字起こしを投稿したいテキストチャンネルで
 | `MAX_UTTERANCE_MS` | `30000` | この長さで発話を確定し、続きを新しい発話として扱います |
 | `VAD_THRESHOLD` | `0.5` | Silero の発話確率のしきい値 |
 | `VAD_START_MS` / `VAD_END_SILENCE_MS` / `VAD_PREROLL_MS` | `96` / `1000` / `320` | 発話開始とみなす連続長、発話終了とみなす無音長、開始検出より前に残しておく音声の長さ |
-| `MIN_UTTERANCE_MS` | `300` | これより短い発話は捨てます |
+| `MIN_UTTERANCE_MS` | `300` | これより短い発話は捨てます。ただし partial をすでに登録した発話は、短くても final で閉じます |
 | `AUDIO_TTL_MIN` / `FAILED_AUDIO_TTL_MIN` | `30` / `1440` | すべての final が確定してから、音声を削除するまでの時間 |
 | `RETRY_MAX` / `RETRY_BACKOFF_MS` | `5` / `2000` | final ジョブの再試行回数と、指数バックオフの基準時間 |
 
@@ -222,7 +222,7 @@ docker compose run --rm koemoji replay \
 - 発話 ID から認識結果を見るには、`SELECT engine, revision, text FROM jobs WHERE utterance_id = '<発話 ID>' AND is_final = 1 AND status = 'completed'` を `queue.db` に実行します。`jobs` の行と `audio/<発話 ID>.pcm` は、すべての final が確定してから `AUDIO_TTL_MIN` (失敗があれば `FAILED_AUDIO_TTL_MIN`) が経つと、一緒に消えます。欠落の大きい発話を比べるときは、この間に実行してください。`jobs.user_id` には、発話した Discord ユーザーの ID が入ります(この列を足す前の行と、replay が登録した行は空です)。
 
   発話のすべての final が確定し、完了したエンジンが 2 つ以上あると、capture が出力の平均一致度(正規化したテキストの全ペアの `1 - 編集距離 / 長い方の長さ` の平均。空と空は 1、空と非空は 0)を `utterance_quality` に保存します。`SELECT utterance_id, agreement, engines FROM utterance_quality WHERE low_agreement = 1` で、`AGREEMENT_LOW_THRESHOLD` 未満の発話を探せます。行は `jobs` と一緒に消えるので、後から使うときは、発話ごとに INFO ログへ出る `utterance <発話 ID> agreement=<一致度> low=<true|false>` を使ってください。capture を再起動する前に登録された発話には保存されません。一致度と認識の誤りの相関は、このリポジトリでは検証していません。replay で認識し直すにも、同じ期間内に音声と `queue.db` をコピーします。
-- `updater` は GitHub Releases の stable version を 10 分ごとに確認し、latest tag を使うアプリ service だけを更新します。version 固定や digest 固定の service は対象外です。更新前に音声・キュー・Discord 投稿を drain し、更新後の health check に失敗した場合は直前の image に戻します。drain が 60 秒以内に完了しない場合や、アプリが drain を拒否した場合(`/update/drain` が 409 を返したとき)は更新を中止します。capture が READY になった後に録音が再開するまでのリースは 120 秒で、worker の drain を待つ間に切れないようにしています。`docker stop` の SIGTERM では、録音中の発話を閉じて final をキューへ登録してから、Discord の接続を閉じます。
+- `updater` は GitHub Releases の stable version を 10 分ごとに確認し、latest tag を使うアプリ service だけを更新します。version 固定や digest 固定の service は対象外です。更新前に音声・キュー・Discord 投稿を drain し、更新後の health check に失敗した場合は直前の image に戻し、そのリリースを `data/update-state/failed-release.json` に記録して、より新しいリリースが出るまで再試行しません。同じリリースをもう一度試したいときは、このファイルを削除してください。drain が 60 秒以内に完了しない場合や、アプリが drain を拒否した場合(`/update/drain` が 409 を返したとき)は更新を中止します。capture が READY になった後に録音が再開するまでのリースは 120 秒で、worker の drain を待つ間に切れないようにしています。`docker stop` の SIGTERM では、録音中の発話を閉じて final をキューへ登録してから、Discord の接続を閉じます。
 - drain の途中で、開いている発話の final をキューへ登録できなかった場合は、その更新を中止して録音を再開します(`/update/drain` は 409 を返します)。失敗は drain ごとに判定するので、次の更新確認で drain をやり直し、登録できれば更新を続けます。drain の外で final の登録に失敗した場合は、ログ(`enqueue failed; dropping utterance`)に残るだけで、更新は止まりません。DB の状態とログは、必要に応じて確認してください。
 - updater は Docker socket と Compose 設定を読み取り専用で mount します。Docker socket はホスト上の root 相当の操作権限を与え、Compose 設定には `.env` の Discord token が含まれます。信頼できる管理者だけがホストと Compose 設定を変更できる環境で実行してください。`UPDATE_CONTROL_SECRET` は推測困難な値を `.env` に保存し、ファイル権限を制限してください。
 

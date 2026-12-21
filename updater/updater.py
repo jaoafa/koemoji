@@ -109,9 +109,17 @@ class Journal:
 
     def read(self) -> dict[str, Any] | None:
         try:
-            return json.loads(self.path.read_text(encoding="utf-8"))
+            content = json.loads(self.path.read_text(encoding="utf-8"))
+            if isinstance(content, dict):
+                return content
         except FileNotFoundError:
             return None
+        except ValueError:
+            pass
+        quarantine = self.path.with_name(self.path.name + ".corrupt")
+        os.replace(self.path, quarantine)
+        LOG.error("%s is corrupt and was moved to %s", self.path, quarantine)
+        return None
 
     def write(self, transaction: dict[str, Any]) -> None:
         fd, name = tempfile.mkstemp(prefix="transaction.", dir=self.path.parent)
@@ -281,6 +289,10 @@ class Updater:
         current_version = next(iter(current.values()))["version"]
         if parse_version(current_version) >= parse_version(release):
             return False
+        failed = self._failed_version()
+        if failed is not None and parse_version(release) <= failed:
+            LOG.info("Release %s is skipped because it is not newer than a rolled-back release", release)
+            return False
         state = {
             "id": str(uuid.uuid4()),
             "release": release,
@@ -325,6 +337,8 @@ class Updater:
                     self._phase(transaction, "HEALTHCHECK")
                 elif phase == "HEALTHCHECK":
                     if not self._healthy(services, transaction["target"]["image_id"]):
+                        LOG.warning("Release %s is unhealthy and will not be retried", transaction["release"])
+                        self._failed_journal().write({"release": transaction["release"]})
                         self._phase(transaction, "ROLLBACK")
                     else:
                         self._phase(transaction, "DONE")
@@ -344,6 +358,27 @@ class Updater:
         except UpdateError:
             LOG.exception("Update transaction %s remains at phase %s", transaction.get("id"), transaction.get("phase"))
             return False
+
+    def cycle(self) -> float:
+        """1 周期分の処理を行い、次の周期までの待ち秒数を返す。例外は送出しない。"""
+        try:
+            transaction = self.journal.read()
+            if transaction:
+                self.resume(transaction)
+                return 60
+            self.check()
+            return 600
+        except Exception:
+            LOG.exception("Update cycle failed")
+            return 60
+
+    def _failed_journal(self) -> Journal:
+        return Journal(self.journal.path.with_name("failed-release.json"))
+
+    def _failed_version(self) -> tuple[int, int, int] | None:
+        record = self._failed_journal().read() or {}
+        tag = record.get("release")
+        return parse_version(tag) if isinstance(tag, str) else None
 
     def _phase(self, transaction: dict[str, Any], phase: str) -> None:
         transaction["phase"] = phase
@@ -463,17 +498,7 @@ def main() -> None:
     with lock_path.open("a+") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         while True:
-            transaction = journal.read()
-            if transaction:
-                updater.resume(transaction)
-                updater.sleep(60)
-                continue
-            try:
-                updater.check()
-                updater.sleep(600)
-            except UpdateError:
-                LOG.exception("Update check failed")
-                updater.sleep(60)
+            updater.sleep(updater.cycle())
 
 
 if __name__ == "__main__":

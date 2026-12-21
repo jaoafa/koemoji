@@ -9,6 +9,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
@@ -37,8 +38,12 @@ public final class UserPipeline implements Closeable {
   private final ArrayDeque<short[]> preroll = new ArrayDeque<>();
   private final short[] cur = new short[WIN];
 
-  private static final int DECIMATE = 3;       // 48 kHz から 16 kHz へ。3 サンプルの平均を 1 サンプルにする
-  private int resampleSum, resampleCount;
+  private static final int DECIMATE = 3;       // 48 kHz から 16 kHz へ
+  private static final int FIR_TAPS = 96;
+  /** 16 kHz の Nyquist(8 kHz)より上を落とす低域通過。間引く前に落とさないと、8 kHz 以上の成分が折り返す。 */
+  private static final float[] FIR = lowPass(FIR_TAPS, 7200.0 / 48000.0);
+  private final float[] history = new float[FIR_TAPS];  // 48 kHz モノラルの直近のサンプル(循環)
+  private int historyPos, phase;
 
   private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(UserPipeline.class);
   private final String name;
@@ -105,20 +110,46 @@ public final class UserPipeline implements Closeable {
   public synchronized void accept(byte[] pcm) {
     if (closed) return;  // VAD はネイティブで close() が解放するため、遅れて届いたパケットで触らない
     long now = clock.getAsLong();
-    if (now - lastAudioMs > GAP_MS) { winFill = 0; resampleSum = 0; resampleCount = 0; }  // 無音の間、Discord は何も送ってこない
+    if (now - lastAudioMs > GAP_MS) { winFill = 0; Arrays.fill(history, 0f); historyPos = 0; phase = 0; }  // 無音の間、Discord は何も送ってこない
     else if (utt != null) driftMs = Math.max(0, driftMs + (now - lastAudioMs) - lastPacketMs);  // 復号に失敗したパケットは届かず、遅れが戻らずに残る
     lastAudioMs = now;
     lastPacketMs = pcm.length / PCM_BYTES_PER_MS;
     ByteBuffer b = ByteBuffer.wrap(pcm).order(ByteOrder.BIG_ENDIAN);
     while (b.remaining() >= 4) {
-      resampleSum += (b.getShort() + b.getShort()) / 2;
-      if (++resampleCount == DECIMATE) {
-        short s = (short) (resampleSum / DECIMATE);
-        resampleSum = 0; resampleCount = 0;
+      history[historyPos] = (b.getShort() + b.getShort()) * 0.5f;
+      historyPos = (historyPos + 1) % FIR_TAPS;
+      if (++phase == DECIMATE) {
+        phase = 0;
+        short s = decimated();
         win[winFill] = s / 32768f; cur[winFill] = s;
         if (++winFill == WIN) { winFill = 0; window(); }
       }
     }
+  }
+
+  /** 最新のサンプルから過去へ FIR を掛けた、16 kHz の 1 サンプル。 */
+  private short decimated() {
+    float acc = 0;
+    for (int k = 0, i = historyPos; k < FIR_TAPS; k++) {
+      i = i == 0 ? FIR_TAPS - 1 : i - 1;
+      acc += FIR[k] * history[i];
+    }
+    return (short) Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, Math.round(acc)));
+  }
+
+  /** Hamming 窓付きの sinc。cutoff は標本化周波数に対する比で、係数の合計(DC ゲイン)が 1 になる。 */
+  private static float[] lowPass(int taps, double cutoff) {
+    double[] h = new double[taps];
+    double sum = 0, mid = (taps - 1) / 2.0;
+    for (int n = 0; n < taps; n++) {
+      double x = n - mid;
+      double sinc = x == 0 ? 2 * cutoff : Math.sin(2 * Math.PI * cutoff * x) / (Math.PI * x);
+      h[n] = sinc * (0.54 - 0.46 * Math.cos(2 * Math.PI * n / (taps - 1)));
+      sum += h[n];
+    }
+    float[] out = new float[taps];
+    for (int n = 0; n < taps; n++) out[n] = (float) (h[n] / sum);
+    return out;
   }
 
   private void window() {
@@ -192,7 +223,7 @@ public final class UserPipeline implements Closeable {
   private boolean finish() {
     try { out.close(); } catch (IOException e) { return abort(e); }
     try {
-      if (bytes < c.minUtteranceMs() * 32L) path.toFile().delete();
+      if (bytes < c.minUtteranceMs() * 32L && rev == 0) path.toFile().delete();  // partial 登録済みなら、final で閉じないと表示側が待ち続ける
       else enqueueAll(true);
       return true;
     } catch (RuntimeException e) {
