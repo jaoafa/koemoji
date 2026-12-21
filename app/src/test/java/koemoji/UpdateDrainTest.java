@@ -2,95 +2,172 @@ package koemoji;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
-import java.time.Duration;
-import java.util.ArrayDeque;
-import java.util.HashMap;
-import java.util.List;
-import java.util.concurrent.atomic.AtomicLong;
+import java.util.Map;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.BooleanSupplier;
+import koemoji.asr.AsrEngine;
+import koemoji.asr.Worker;
 import koemoji.queue.Db;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+/** bot を使わずに、drain の状態遷移(READY、リース、cancel、上限、競合)を、キューと worker だけで確かめる。 */
 class UpdateDrainTest {
-  private static Db db() throws Exception {
-    var tmp = Files.createTempDirectory("koemoji-update-drain");
-    var env = new HashMap<String, String>();
-    env.put("MODE", "capture");
-    env.put("AUDIO_DIR", tmp.resolve("audio").toString());
-    env.put("QUEUE_DB", tmp.resolve("q.db").toString());
-    return new Db(Config.of(env::get));
+  private static final long LONG_MS = 600_000;
+
+  private Config c;
+  private Db db;
+  private int aliveBefore;
+  private final AtomicReference<Throwable> background = new AtomicReference<>();
+
+  @BeforeEach void setUp() throws Exception {
+    var dir = Files.createTempDirectory("cwdrain");
+    c = Config.of(Map.of("AUDIO_DIR", dir.resolve("audio").toString(), "QUEUE_DB", dir.resolve("q.db").toString(),
+        "WORKER_ENGINES", "fake", "ASR_ENGINES", "fake", "RETRY_MAX", "2", "RETRY_BACKOFF_MS", "1")::get);
+    Files.createDirectories(c.audioDir());
+    db = new Db(c);
+    aliveBefore = Worker.alive();
   }
 
-  private static final class FakeCapture implements UpdateDrain.Capture {
-    final ArrayDeque<Boolean> results;
-    int resumed;
-
-    FakeCapture(Boolean... results) { this.results = new ArrayDeque<>(List.of(results)); }
-
-    @Override public boolean beginDrain() { return results.remove(); }
-    @Override public void resumeDrain() { resumed++; }
-    @Override public long transcriptInflight() { return 0; }
-    @Override public long activePipelines() { return 0; }
+  @AfterEach void stopWorkerThreads() throws Exception {
+    Thread.getAllStackTraces().keySet().stream().filter(t -> t.getName().startsWith("asr-fake")).forEach(Thread::interrupt);
+    await(() -> Worker.alive() == aliveBefore);
   }
 
-  private static final class IdleClaims implements UpdateDrain.Claims {
-    @Override public void stopClaims() {}
-    @Override public void resumeClaims() {}
-    @Override public boolean isIdle() { return true; }
-  }
-
-  private static boolean waitFor(java.util.function.BooleanSupplier condition) throws InterruptedException {
-    long deadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();
-    while (System.nanoTime() < deadline) {
-      if (condition.getAsBoolean()) return true;
+  private static void await(BooleanSupplier condition) throws Exception {
+    long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10);
+    while (!condition.getAsBoolean()) {
+      if (System.nanoTime() > deadline) fail("condition not met within 10 s");
       Thread.sleep(20);
     }
-    return condition.getAsBoolean();
   }
 
-  @Test void aFailedDrainDoesNotStopTheNextBeginFromSucceeding() throws Exception {
-    var capture = new FakeCapture(false, true);
-    var drain = new UpdateDrain(db(), capture, new IdleClaims());
+  private void enqueueJob() throws Exception {
+    var audio = c.audioDir().resolve("u.pcm");
+    var b = ByteBuffer.allocate(3200).order(ByteOrder.LITTLE_ENDIAN);
+    for (int i = 0; i < 1600; i++) b.putShort((short) 16000);
+    Files.write(audio, b.array());
+    db.enqueue("u", 1, true, audio.toString(), b.capacity(), "fake");
+  }
 
-    assertFalse(drain.begin());
-    assertEquals(UpdateDrain.Phase.FAILED, drain.status().phase());
-    assertEquals(1, capture.resumed);
+  private Worker startFakeWorker() throws Exception {
+    AsrEngine engine = new AsrEngine() {
+      @Override public Capabilities capabilities() { return new Capabilities("fake", false, 30, true); }
+      @Override public Result recognizePartial(float[] samples) { return recognizeFinal(samples); }
+      @Override public Result recognizeFinal(float[] samples) { return new Result("text", 0, 0); }
+      @Override public void close() {}
+    };
+    var worker = Worker.start(c, db, (name, config) -> engine);
+    await(() -> Worker.alive() == aliveBefore + 1);
+    return worker;
+  }
 
+  private UpdateDrain drain(Worker worker, long maxDrainMs, long readyLeaseMs) {
+    return new UpdateDrain(db, null, worker, maxDrainMs, readyLeaseMs);
+  }
+
+  @Test void theDefaultReadyLeaseOutlastsTheUpdatersWorkerDrainWait() {
+    assertTrue(UpdateDrain.READY_LEASE_MS > 65_000);
+  }
+
+  @Test void emptyQueueBecomesReadyOnceDrainStarts() throws Exception {
+    var drain = drain(null, LONG_MS, LONG_MS);
     assertTrue(drain.begin());
-    assertTrue(waitFor(() -> drain.status().phase() == UpdateDrain.Phase.READY));
+    await(() -> drain.status().phase() == UpdateDrain.Phase.READY);
   }
 
-  @Test void cancelReturnsAFailedDrainToRunning() throws Exception {
-    var drain = new UpdateDrain(db(), new FakeCapture(false), new IdleClaims());
-    assertFalse(drain.begin());
+  @Test void drainWaitsForPendingJobsAndUnappliedResultsBeforeBecomingReady() throws Exception {
+    enqueueJob();
+    var drain = drain(null, LONG_MS, LONG_MS);
+    assertTrue(drain.begin());
+    Thread.sleep(300);
+    assertEquals(UpdateDrain.Phase.DRAINING, drain.status().phase());
+    assertEquals(1, drain.status().pendingJobs());
 
-    assertTrue(drain.cancel());
+    var job = db.claim("w", "fake").orElseThrow();
+    db.complete(job.id(), "w", "text");
+    Thread.sleep(300);
+    assertEquals(UpdateDrain.Phase.DRAINING, drain.status().phase());
+    assertEquals(1, drain.status().unappliedResults());
+
+    db.markApplied(db.pollDone().stream().map(Db.Done::id).toList());
+    await(() -> drain.status().phase() == UpdateDrain.Phase.READY);
+  }
+
+  @Test void readyLeaseExpiryReturnsToRunning() throws Exception {
+    var drain = drain(null, LONG_MS, 200);
+    assertTrue(drain.begin());
+    await(() -> drain.status().phase() == UpdateDrain.Phase.READY);
+    Thread.sleep(250);
+    drain.maintain();
     assertEquals(UpdateDrain.Phase.RUNNING, drain.status().phase());
   }
 
-  @Test void beginIsRefusedWhileAnotherDrainIsInProgress() throws Exception {
-    var drain = new UpdateDrain(db(), new FakeCapture(true), new IdleClaims());
+  @Test void readyIsKeptWhileTheLeaseIsValid() throws Exception {
+    var drain = drain(null, LONG_MS, LONG_MS);
     assertTrue(drain.begin());
-
-    assertFalse(drain.begin());
-  }
-
-  @Test void readyReturnsToRunningOnlyAfterTheLeaseExpires() throws Exception {
-    var now = new AtomicLong();
-    var drain = new UpdateDrain(db(), new FakeCapture(true), new IdleClaims(), now::get, 1_000);
-    assertTrue(drain.begin());
-    assertTrue(waitFor(() -> drain.status().phase() == UpdateDrain.Phase.READY));
-
-    now.addAndGet(999_000_000L);
+    await(() -> drain.status().phase() == UpdateDrain.Phase.READY);
     drain.maintain();
     assertEquals(UpdateDrain.Phase.READY, drain.status().phase());
-
-    now.addAndGet(1_000_000L);
-    drain.maintain();
-    assertEquals(UpdateDrain.Phase.RUNNING, drain.status().phase());
   }
 
-  @Test void theReadyLeaseOutlastsTheUpdatersWorkerDrainWait() {
-    assertTrue(UpdateDrain.READY_LEASE_MS > 65_000);
+  @Test void cancelReturnsToRunningAndTheWorkerClaimsJobsAgain() throws Exception {
+    var worker = startFakeWorker();
+    var drain = drain(worker, LONG_MS, LONG_MS);
+    assertTrue(drain.begin());
+    await(() -> drain.status().phase() == UpdateDrain.Phase.READY);
+    enqueueJob();
+    Thread.sleep(500);
+    assertEquals(Map.of("fake|queued", 1L), db.counts());
+
+    assertTrue(drain.cancel());
+
+    assertEquals(UpdateDrain.Phase.RUNNING, drain.status().phase());
+    await(() -> db.counts().equals(Map.of("fake|completed", 1L)));
+  }
+
+  @Test void cancelWhileRunningDoesNothing() {
+    assertFalse(drain(null, LONG_MS, LONG_MS).cancel());
+  }
+
+  @Test void secondBeginIsRejectedWhileADrainIsInProgress() throws Exception {
+    var drain = drain(null, LONG_MS, LONG_MS);
+    assertTrue(drain.begin());
+    assertFalse(drain.begin());
+    await(() -> drain.status().phase() == UpdateDrain.Phase.READY);
+    assertFalse(drain.begin());
+  }
+
+  @Test void drainThatExceedsTheLimitReturnsToRunningAndTheWorkerClaimsAgain() throws Exception {
+    var worker = startFakeWorker();
+    enqueueJob();
+    var drain = drain(worker, 2_000, LONG_MS);
+    assertTrue(drain.begin());
+    await(() -> db.counts().equals(Map.of("fake|completed", 1L)));
+    assertEquals(UpdateDrain.Phase.DRAINING, drain.status().phase());
+
+    await(() -> drain.status().phase() == UpdateDrain.Phase.RUNNING);
+
+    db.enqueue("v", 1, true, c.audioDir().resolve("u.pcm").toString(), 3200, "fake");
+    await(() -> db.counts().equals(Map.of("fake|completed", 2L)));
+  }
+
+  @Test void concurrentBeginAndCancelNeverLeaveTheDrainBroken() throws Exception {
+    var drain = drain(null, LONG_MS, LONG_MS);
+    Runnable begins = () -> { try { for (int i = 0; i < 300; i++) drain.begin(); } catch (Throwable t) { background.set(t); } };
+    Runnable cancels = () -> { try { for (int i = 0; i < 300; i++) drain.cancel(); } catch (Throwable t) { background.set(t); } };
+    var a = Thread.ofPlatform().start(begins);
+    var b = Thread.ofPlatform().start(cancels);
+    a.join();
+    b.join();
+    assertNull(background.get());
+    drain.cancel();
+    assertEquals(UpdateDrain.Phase.RUNNING, drain.status().phase());
+    assertTrue(drain.begin());
   }
 }

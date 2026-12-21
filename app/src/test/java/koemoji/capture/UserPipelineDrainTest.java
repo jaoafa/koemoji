@@ -92,6 +92,19 @@ class UserPipelineDrainTest {
     assertTrue(pipeline.closeForDrain());
   }
 
+  @Test void cancelReturnsAFailedDrainToRunning() throws Exception {
+    Fixture fixture = fixture();
+    Bot bot = new Bot(fixture.config(), fixture.db());
+    Object handler = handler(bot);
+    ((Map<Long, UserPipeline>) field(handler.getClass(), "users").get(handler)).put(1L, fixture.pipeline());
+    ((Map<Long, Object>) field(Bot.class, "handlers").get(bot)).put(1L, handler);
+    var drain = new UpdateDrain(fixture.db(), bot, null);
+    assertFalse(drain.begin());
+
+    assertTrue(drain.cancel());
+    assertEquals(UpdateDrain.Phase.RUNNING, drain.status().phase());
+  }
+
   private record Fixture(Config config, Db db, UserPipeline pipeline) {}
 
   private static Fixture fixture() throws Exception {

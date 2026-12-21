@@ -30,14 +30,21 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
   private static final String EVENT = "conversation.item.input_audio_transcription.";
   private static final int CHUNK_SAMPLES = 3200;  // 200 ms
   private static final long SESSION_MAX_MS = 55 * 60_000L;  // サービス側の上限は 1 時間
-  private static final long CONNECT_TIMEOUT_MS = 15_000;
-  private static final long FINAL_TIMEOUT_MS = 30_000;
+  private static final long DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
+  private static final long DEFAULT_FINAL_TIMEOUT_MS = 30_000;
   private static final int MAX_ACTIVE_UTTERANCES = 8;
   private static final int MAX_IDLE_SESSIONS = 4;
 
+  /** 接続を張って、イベントを受けるリスナーを登録する。テストが偽の接続を差し込むための口。 */
+  interface Connector {
+    CompletableFuture<WebSocket> connect(WebSocket.Listener listener);
+  }
+
   private final URI uri;
   private final String apiKey, deployment, language;
+  private final long connectTimeoutMs, finalTimeoutMs;
   private final HttpClient http = HttpClient.newHttpClient();
+  private final Connector connector;
 
   private final SessionBook<Session> sessions = new SessionBook<>(new SessionBook.Ops<>() {
     @Override public Session open() throws Exception { return AzureMaiStreamingEngine.this.open(); }
@@ -49,10 +56,19 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
   public AzureMaiStreamingEngine(Config c) { this(c, System::getenv); }
 
   AzureMaiStreamingEngine(Config c, Function<String, String> env) {
+    this(c, env, null, DEFAULT_CONNECT_TIMEOUT_MS, DEFAULT_FINAL_TIMEOUT_MS);
+  }
+
+  /** {@code connector} が null なら、{@link HttpClient} の WebSocket で接続する。 */
+  AzureMaiStreamingEngine(Config c, Function<String, String> env, Connector connector, long connectTimeoutMs, long finalTimeoutMs) {
+    this.connectTimeoutMs = connectTimeoutMs;
+    this.finalTimeoutMs = finalTimeoutMs;
     this.uri = realtimeUri(required(env, "AZURE_MAI_ENDPOINT"));
     this.apiKey = required(env, "AZURE_MAI_API_KEY");
     this.deployment = required(env, "AZURE_MAI_DEPLOYMENT_NAME");
     this.language = c.language().isBlank() ? null : c.language().strip();
+    this.connector = connector != null ? connector : listener -> http.newWebSocketBuilder().header("api-key", apiKey)
+        .connectTimeout(Duration.ofMillis(connectTimeoutMs)).buildAsync(uri, listener);
   }
 
   /** worker を起動する前に、必須の環境変数がそろっているかを確かめる。値の形式の検査は、コンストラクターが行う。 */
@@ -123,17 +139,16 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
       return new Result(session.text(), 0, 0);
     }
     session.send("{\"type\":\"input_audio_buffer.commit\"}");
-    String text = session.awaitCompleted(FINAL_TIMEOUT_MS);
+    String text = session.awaitCompleted(finalTimeoutMs);
     sessions.finish(key);
     return new Result(text, 0, 0);
   }
 
   private Session open() throws Exception {
-    var s = new Session();
-    s.ws = http.newWebSocketBuilder().header("api-key", apiKey).connectTimeout(Duration.ofMillis(CONNECT_TIMEOUT_MS))
-        .buildAsync(uri, s).get(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    var s = new Session(connectTimeoutMs);
+    s.ws = connector.connect(s).get(connectTimeoutMs, TimeUnit.MILLISECONDS);
     try {
-      s.created.get(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+      s.created.get(connectTimeoutMs, TimeUnit.MILLISECONDS);
       var transcription = DataObject.empty().put("model", deployment);
       if (language != null) transcription.put("language", language);
       var input = DataObject.empty().put("format", DataObject.empty().put("type", "audio/pcm").put("rate", 16000))
@@ -141,7 +156,7 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
       var update = DataObject.empty().put("type", "session.update")
           .put("session", DataObject.empty().put("type", "transcription").put("audio", DataObject.empty().put("input", input)));
       s.send(update.toString());
-      s.updated.get(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+      s.updated.get(connectTimeoutMs, TimeUnit.MILLISECONDS);
     } catch (Exception e) {
       s.ws.abort();
       throw e;
@@ -165,12 +180,15 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
   static final class Session implements WebSocket.Listener {
     final CompletableFuture<Void> created = new CompletableFuture<>(), updated = new CompletableFuture<>();
     WebSocket ws;
+    private final long sendTimeoutMs;
     private final long openedAt = System.currentTimeMillis();
     private final StringBuilder frame = new StringBuilder();
     private final StringBuilder delta = new StringBuilder();
     private String intermediate = "";
     private volatile CompletableFuture<String> completed = new CompletableFuture<>();
     private volatile Throwable failure;
+
+    Session(long sendTimeoutMs) { this.sendTimeoutMs = sendTimeoutMs; }
 
     boolean alive() { return failure == null && !ws.isInputClosed() && !ws.isOutputClosed(); }
     long ageMs() { return System.currentTimeMillis() - openedAt; }
@@ -184,7 +202,7 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
 
     void send(String json) throws Exception {
       throwIfFailed();
-      ws.sendText(json, true).get(CONNECT_TIMEOUT_MS, TimeUnit.MILLISECONDS);  // sendText は前の送信の完了を待つ必要がある
+      ws.sendText(json, true).get(sendTimeoutMs, TimeUnit.MILLISECONDS);  // sendText は前の送信の完了を待つ必要がある
     }
 
     void throwIfFailed() { if (failure != null) throw new IllegalStateException("MAI streaming session failed: " + failure.getMessage(), failure); }

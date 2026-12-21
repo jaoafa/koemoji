@@ -52,8 +52,8 @@ jobs:
           cache: maven
       - run: python3 -m unittest discover -s updater/tests
       - run: scripts/install-sherpa.sh
-      # PipelineTest と UserPipelineTest は、data/models のモデルと音声入りの wav が必要なので、ここではスキップされる。
-      # CtcConfidenceTest はモデルを取得して必ず実行する。sherpa-onnx の更新で確信度のパッチが壊れたら、ここで失敗する。
+      # REQUIRE_MODEL_TESTS=1 のとき、モデルを要するテストはモデルを取得して必ず実行する(取得できなければスキップせず失敗する)。
+      # sherpa-onnx の更新で確信度のパッチが壊れたら、ここで失敗する。
       - run: mvn -B verify
         env:
           REQUIRE_MODEL_TESTS: "1"

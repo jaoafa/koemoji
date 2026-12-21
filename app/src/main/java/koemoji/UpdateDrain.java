@@ -1,9 +1,9 @@
 package koemoji;
 
 import koemoji.asr.Worker;
+import koemoji.capture.Bot;
 import koemoji.queue.Db;
 import java.util.concurrent.atomic.AtomicReference;
-import java.util.function.LongSupplier;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
@@ -14,42 +14,26 @@ public final class UpdateDrain {
   public record Status(Phase phase, long pendingJobs, long unappliedResults, long transcriptInflight,
       int activeWorkers, long activePipelines) {}
 
-  /** capture 側 (Bot)。drain の失敗は beginDrain の戻り値で、その drain ごとに伝える。 */
-  public interface Capture {
-    boolean beginDrain();
-    void resumeDrain();
-    long transcriptInflight();
-    long activePipelines();
-  }
-
-  public interface Claims {
-    void stopClaims();
-    void resumeClaims();
-    boolean isIdle();
-  }
-
   private static final long MAX_DRAIN_MS = 60_000;
   /** updater は capture が READY になった後に、worker の drain を最大 65 秒待つ。その間にリースが切れて録音が再開しないよう、これより十分長くする。 */
   static final long READY_LEASE_MS = 120_000;
 
   private final Db db;
-  private final Capture bot;
-  private final Claims worker;
-  private final LongSupplier nanoClock;
+  private final Bot bot;
+  private final Worker worker;
+  private final long maxDrainMs;
   private final long readyLeaseMs;
   private final AtomicReference<Phase> phase = new AtomicReference<>(Phase.RUNNING);
   private volatile long drainStartedAt;
   private volatile long readyAt;
 
-  public UpdateDrain(Db db, Capture bot, Claims worker) {
-    this(db, bot, worker, System::nanoTime, READY_LEASE_MS);
-  }
+  public UpdateDrain(Db db, Bot bot, Worker worker) { this(db, bot, worker, MAX_DRAIN_MS, READY_LEASE_MS); }
 
-  UpdateDrain(Db db, Capture bot, Claims worker, LongSupplier nanoClock, long readyLeaseMs) {
+  UpdateDrain(Db db, Bot bot, Worker worker, long maxDrainMs, long readyLeaseMs) {
     this.db = db;
     this.bot = bot;
     this.worker = worker;
-    this.nanoClock = nanoClock;
+    this.maxDrainMs = maxDrainMs;
     this.readyLeaseMs = readyLeaseMs;
     Executors.newSingleThreadScheduledExecutor(r -> Thread.ofPlatform().daemon().name("update-drain-lease").unstarted(r))
         .scheduleWithFixedDelay(this::maintain, 1, 1, TimeUnit.SECONDS);
@@ -65,7 +49,7 @@ public final class UpdateDrain {
     Phase current = phase.get();
     if (current != Phase.RUNNING && current != Phase.FAILED) return false;
     phase.set(Phase.DRAINING);
-    drainStartedAt = nanoClock.getAsLong();
+    drainStartedAt = System.nanoTime();
     if (bot != null && !bot.beginDrain()) {
       phase.set(Phase.FAILED);
       bot.resumeDrain();
@@ -87,7 +71,7 @@ public final class UpdateDrain {
 
   private void run() {
     while (phase.get() == Phase.DRAINING) {
-      if ((nanoClock.getAsLong() - drainStartedAt) / 1_000_000 >= MAX_DRAIN_MS) {
+      if ((System.nanoTime() - drainStartedAt) / 1_000_000 >= maxDrainMs) {
         cancel();
         return;
       }
@@ -98,7 +82,7 @@ public final class UpdateDrain {
           if (worker != null) worker.stopClaims();
           if (worker == null || worker.isIdle()) {
             phase.set(Phase.READY);
-            readyAt = nanoClock.getAsLong();
+            readyAt = System.nanoTime();
             return;
           }
         }
@@ -109,6 +93,6 @@ public final class UpdateDrain {
   }
 
   public void maintain() {
-    if (phase.get() == Phase.READY && (nanoClock.getAsLong() - readyAt) / 1_000_000 >= readyLeaseMs) cancel();
+    if (phase.get() == Phase.READY && (System.nanoTime() - readyAt) / 1_000_000 >= readyLeaseMs) cancel();
   }
 }
