@@ -70,18 +70,36 @@ class BotTest {
     assertEquals(OptionalLong.empty(), Bot.pickStartupChannel(List.of()));
   }
 
-  @Test void channelRegistrationRequiresViewAndSendPermissionsAndPreservesTheCurrentRoute() throws Exception {
+  private static Db newDb() throws Exception {
     var tmp = Files.createTempDirectory("cwbot");
-    var cfg = Config.of(Map.of("AUDIO_DIR", tmp.resolve("audio").toString(), "QUEUE_DB", tmp.resolve("q.db").toString())::get);
-    var db = new Db(cfg);
-    db.register(1, 10);
+    return new Db(Config.of(Map.of("AUDIO_DIR", tmp.resolve("audio").toString(), "QUEUE_DB", tmp.resolve("q.db").toString())::get));
+  }
 
-    assertTrue(Bot.canRegisterChannel(1, 1, true, true));
-    assertFalse(Bot.canRegisterChannel(1, 1, false, true));
-    assertFalse(Bot.canRegisterChannel(1, 1, true, false));
-    assertFalse(Bot.canRegisterChannel(1, 2, true, true));
-    if (Bot.canRegisterChannel(1, 1, true, false)) db.register(1, 11);
+  @Test void channelRegistrationRequiresViewAndSendPermissionsInTheSameGuild() throws Exception {
+    var db = newDb();
+    db.register(1, 10);
+    db.register(1, "a", 20);
+
+    assertFalse(Bot.tryRegister(db, 1, 11, 1, false, true, null));
+    assertFalse(Bot.tryRegister(db, 1, 11, 1, true, false, null));
+    assertFalse(Bot.tryRegister(db, 1, 11, 2, true, true, null));
+    assertFalse(Bot.tryRegister(db, 1, 21, 1, true, false, "a"));
 
     assertEquals(10L, db.channelOf(1));
+    assertEquals(20L, db.routeOf(1, "a"));
+  }
+
+  @Test void registeringReplacesTheDefaultRouteOrOnlyTheNamedEngineRoute() throws Exception {
+    var db = newDb();
+    db.register(1, 10);
+    db.register(1, "a", 20);
+
+    assertTrue(Bot.tryRegister(db, 1, 11, 1, true, true, null));
+    assertEquals(11L, db.channelOf(1));
+    assertEquals(20L, db.routeOf(1, "a"));
+
+    assertTrue(Bot.tryRegister(db, 1, 21, 1, true, true, "a"));
+    assertEquals(11L, db.channelOf(1));
+    assertEquals(21L, db.routeOf(1, "a"));
   }
 }

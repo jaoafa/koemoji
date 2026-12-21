@@ -286,7 +286,7 @@ e2e/run.sh
 ```sh
 sudo apt-get install build-essential cmake git
 scripts/install-sherpa.sh   # 初回と、既存環境をこの変更へ更新した後に実行: token score 対応の Java/JNI binding を ~/.m2 に入れます
-mvn test      # PipelineTest は data/models に sensevoice と test_silero_vad.wav、UserPipelineTest は silero_vad.onnx と test_silero_vad.wav があるときだけ実行されます(wav は音声を含む 16 kHz モノラル 16-bit の WAV を自分で置きます)
+mvn test      # モデルを要するテストは、モデルが無いとスキップされます。REQUIRE_MODEL_TESTS=1 を付けると、モデルを取得して必ず実行します(CI と同じ。取得できなければ失敗します)
 mvn package   # app/target/koemoji.jar
 python3 -m unittest discover -s updater/tests   # updater のテスト
 ```

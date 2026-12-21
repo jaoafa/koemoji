@@ -8,7 +8,7 @@ import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 
 class AzureMaiStreamingEngineTest {
-  private static AzureMaiStreamingEngine.Session session() { return new AzureMaiStreamingEngine.Session(); }
+  private static AzureMaiStreamingEngine.Session session() { return new AzureMaiStreamingEngine.Session(1000); }
 
   @Test void buildsTheRealtimeUriFromTheResourceRoot() {
     var expected = URI.create("wss://res.services.ai.azure.com/mai/v1/realtime?intent=transcription");
