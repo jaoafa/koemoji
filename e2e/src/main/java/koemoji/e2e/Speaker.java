@@ -24,13 +24,15 @@ final class Speaker implements AutoCloseable {
   private final Guild guild;
   private final long koemojiId;
   private final List<byte[]> fixture;
+  private final java.util.Map<String, Long> engineChannels;
   private final ConcurrentLinkedQueue<byte[]> playing = new ConcurrentLinkedQueue<>();
   final ConnectionTimeline timeline = new ConnectionTimeline();
   final Transcripts transcripts;
 
   Speaker(Env env) throws Exception {
     koemojiId = env.getLong("E2E_KOEMOJI_USER_ID");
-    transcripts = new Transcripts(env.getLong("E2E_TEXT_CHANNEL_ID"), koemojiId);
+    engineChannels = env.engineChannels();
+    transcripts = new Transcripts(java.util.Set.copyOf(engineChannels.values()), koemojiId);
     fixture = Wav.frames(Wav.fixture());
     jda = JDABuilder.createLight(env.get("E2E_SPEAKER_TOKEN"),
             GatewayIntent.GUILD_VOICE_STATES, GatewayIntent.GUILD_MESSAGES, GatewayIntent.MESSAGE_CONTENT)
@@ -54,6 +56,9 @@ final class Speaker implements AutoCloseable {
       @Override public void onStatusChange(ConnectionStatus status) { timeline.onStatus(status); }
     });
   }
+
+  /** エンジン名から、その文字起こしの投稿先チャンネルの ID への対応。 */
+  java.util.Map<String, Long> engineChannels() { return engineChannels; }
 
   AudioChannel channel(long id) {
     AudioChannel ch = guild.getChannelById(AudioChannel.class, id);

@@ -74,10 +74,14 @@ final class Scenario {
     speaker.leave(CONNECT);
   }
 
+  /** 固定音声を 1 回再生し、すべてのエンジンの投稿先に、それぞれの文字起こしが届くことを確かめる。 */
   private static void playAndExpectTranscript(Speaker speaker) throws InterruptedException {
     Instant since = Instant.now();
     speaker.play();
-    if (!speaker.transcripts.await(since, TRANSCRIPT)) throw new IllegalStateException("No matching transcript within " + TRANSCRIPT.toSeconds() + "s");
+    var missing = speaker.transcripts.await(since, TRANSCRIPT);
+    var engines = speaker.engineChannels().entrySet().stream().filter(e -> missing.contains(e.getValue())).map(java.util.Map.Entry::getKey).toList();
+    if (!engines.isEmpty()) throw new IllegalStateException("No matching transcript within " + TRANSCRIPT.toSeconds() + "s for engines " + engines);
+    log.info("transcripts arrived for engines {}", speaker.engineChannels().keySet());
   }
 
   private static void step(String name) { log.info("step {}", name); }

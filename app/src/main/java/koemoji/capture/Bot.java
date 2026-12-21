@@ -231,21 +231,26 @@ public final class Bot extends ListenerAdapter {
    */
   private void startE2e(Config.E2eTarget t) {
     Guild g = jda.getGuildById(t.guildId());
-    var text = g == null ? null : g.getChannelById(GuildMessageChannel.class, t.textChannelId());
     var voice = g == null ? null : g.getChannelById(AudioChannel.class, t.voiceChannelId());
-    if (text == null || voice == null) {
-      log.error("e2e: guild={} text channel={} or voice channel={} is not visible to the bot", t.guildId(), t.textChannelId(), t.voiceChannelId());
+    if (voice == null || !g.getSelfMember().hasPermission(voice, Permission.VOICE_CONNECT)) {
+      log.error("e2e: guild={} or voice channel={} is not usable by the bot", t.guildId(), t.voiceChannelId());
       System.exit(1);
     }
     var self = g.getSelfMember();
-    if (!canRegisterChannel(g.getIdLong(), text.getGuild().getIdLong(),
-            self.hasPermission(text, Permission.VIEW_CHANNEL), self.hasPermission(text, Permission.MESSAGE_SEND))
-        || !self.hasPermission(voice, Permission.VOICE_CONNECT)) {
-      log.error("e2e: the bot lacks permissions on text channel={} or voice channel={}", t.textChannelId(), t.voiceChannelId());
-      System.exit(1);
-    }
-    registerRoute(g, text, null);
-    log.info("e2e: registered guild={} channel={}", g.getId(), text.getId());
+    var texts = new LinkedHashMap<String, GuildMessageChannel>();
+    t.engineChannels().forEach((engine, id) -> {
+      var text = g.getChannelById(GuildMessageChannel.class, id);
+      if (text == null || !canRegisterChannel(g.getIdLong(), text.getGuild().getIdLong(),
+          self.hasPermission(text, Permission.VIEW_CHANNEL), self.hasPermission(text, Permission.MESSAGE_SEND))) {
+        log.error("e2e: text channel={} for engine={} is not usable by the bot", id, engine);
+        System.exit(1);
+      }
+      texts.put(engine, text);
+    });
+    texts.forEach((engine, text) -> {
+      registerRoute(g, text, engine);
+      log.info("e2e: registered guild={} engine={} channel={}", g.getId(), engine, text.getId());
+    });
     log.info("e2e: joining voice channel={}", voice.getId());
     connect(g, voice);
     Runtime.getRuntime().addShutdownHook(new Thread(() -> {

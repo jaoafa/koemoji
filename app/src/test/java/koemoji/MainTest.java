@@ -155,10 +155,25 @@ class MainTest {
   }
 
   @Test void validateRejectsE2eModeWithoutCapture() throws Exception {
-    var e2e = java.util.Map.of("E2E_MODE", "true", "E2E_GUILD_ID", "1", "E2E_VOICE_CHANNEL_ID", "2", "E2E_TEXT_CHANNEL_ID", "3");
+    var e2e = java.util.Map.of("E2E_MODE", "true", "E2E_GUILD_ID", "1", "E2E_VOICE_CHANNEL_ID", "2", "E2E_ENGINE_CHANNELS", "sensevoice:3");
     Main.validate(config(e2e));
     var worker = new HashMap<>(e2e);
     worker.put("MODE", "worker");
     assertThrows(IllegalStateException.class, () -> Main.validate(config(worker)));
+  }
+
+  @Test void validateRequiresAChannelForExactlyTheConfiguredEngines() throws Exception {
+    var base = new HashMap<>(java.util.Map.of("E2E_MODE", "true", "E2E_GUILD_ID", "1", "E2E_VOICE_CHANNEL_ID", "2"));
+    base.put("ASR_ENGINES", "sensevoice,reazon-ja");
+    var both = new HashMap<>(base);
+    both.put("E2E_ENGINE_CHANNELS", "sensevoice:3,reazon-ja:4");
+    Main.validate(config(both));
+    var missing = new HashMap<>(base);
+    missing.put("E2E_ENGINE_CHANNELS", "sensevoice:3");
+    assertThrows(IllegalStateException.class, () -> Main.validate(config(missing)));
+    var extra = new HashMap<>(both);
+    extra.put("ASR_ENGINES", "sensevoice");
+    extra.put("WORKER_ENGINES", "sensevoice");
+    assertThrows(IllegalStateException.class, () -> Main.validate(config(extra)));
   }
 }

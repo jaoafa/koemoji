@@ -30,8 +30,8 @@ public record Config(
     Map<String, Integer> partialMsByEngine, int jobStartWaitWarnSec, double agreementLowThreshold,
     Optional<E2eTarget> e2e) {
 
-  /** 実 Discord の E2E テストで、起動時に登録して参加する先。 */
-  public record E2eTarget(long guildId, long voiceChannelId, long textChannelId) {}
+  /** 実 Discord の E2E テストで、起動時に登録して参加する先。エンジンごとに投稿先のテキストチャンネルを持つ。 */
+  public record E2eTarget(long guildId, long voiceChannelId, Map<String, Long> engineChannels) {}
 
   public static final String DEFAULT_MESSAGE_FORMAT = "`{user}`: `{text}`";
   public static final String GREEDY_SEARCH = "greedy_search";
@@ -90,7 +90,17 @@ public record Config(
   /** E2E_MODE=true のときだけ有効になる。ID だけが紛れ込んでも、本番では有効にしない。 */
   private static Optional<E2eTarget> e2eTarget(BiFunction<String, String, String> s) {
     if (!strictBoolean("E2E_MODE", s.apply("E2E_MODE", "false"))) return Optional.empty();
-    return Optional.of(new E2eTarget(e2eId(s, "E2E_GUILD_ID"), e2eId(s, "E2E_VOICE_CHANNEL_ID"), e2eId(s, "E2E_TEXT_CHANNEL_ID")));
+    return Optional.of(new E2eTarget(e2eId(s, "E2E_GUILD_ID"), e2eId(s, "E2E_VOICE_CHANNEL_ID"), e2eEngineChannels(s.apply("E2E_ENGINE_CHANNELS", ""))));
+  }
+
+  /** "sensevoice:123,reazon-ja:456" のように、エンジンごとの投稿先チャンネルの ID を読む。 */
+  private static Map<String, Long> e2eEngineChannels(String v) {
+    var out = byEngine("E2E_ENGINE_CHANNELS", v, "channel", (entry, id) -> {
+      try { return Long.parseLong(id); }
+      catch (NumberFormatException e) { throw new NumberFormatException("E2E_ENGINE_CHANNELS channel must be an integer"); }
+    });
+    if (out.isEmpty()) throw new IllegalArgumentException("E2E_ENGINE_CHANNELS is required when E2E_MODE=true");
+    return out;
   }
 
   private static long e2eId(BiFunction<String, String, String> s, String key) {

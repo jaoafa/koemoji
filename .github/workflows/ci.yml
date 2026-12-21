@@ -89,7 +89,7 @@ jobs:
       - id: check
         run: |
           missing=""
-          for name in E2E_KOEMOJI_TOKEN E2E_SPEAKER_TOKEN E2E_GUILD_ID E2E_VOICE_CHANNEL_ID E2E_TEXT_CHANNEL_ID E2E_KOEMOJI_USER_ID; do
+          for name in E2E_KOEMOJI_TOKEN E2E_SPEAKER_TOKEN E2E_GUILD_ID E2E_VOICE_CHANNEL_ID E2E_ENGINE_CHANNELS E2E_KOEMOJI_USER_ID; do
             [ -n "${!name}" ] || missing="$missing $name"
           done
           if [ -n "$missing" ]; then
@@ -103,13 +103,42 @@ jobs:
           E2E_SPEAKER_TOKEN: ${{ secrets.E2E_SPEAKER_TOKEN }}
           E2E_GUILD_ID: ${{ vars.E2E_GUILD_ID }}
           E2E_VOICE_CHANNEL_ID: ${{ vars.E2E_VOICE_CHANNEL_ID }}
-          E2E_TEXT_CHANNEL_ID: ${{ vars.E2E_TEXT_CHANNEL_ID }}
+          E2E_ENGINE_CHANNELS: ${{ vars.E2E_ENGINE_CHANNELS }}
           E2E_KOEMOJI_USER_ID: ${{ vars.E2E_KOEMOJI_USER_ID }}
+
+  # E2E で使う全エンジンのモデルを、キャッシュへ用意する。fork のコードをチェックアウトするジョブでキャッシュへ書くと、
+  # 後の master と定期実行(シークレットを使う)がそれを読むキャッシュ汚染になるので、保存は、PR のコードをチェックアウトしない
+  # このジョブだけが行う。pull_request_target では動かさず、e2e ジョブはキャッシュを読むだけにする。
+  e2e-models:
+    name: E2E models cache
+    needs: e2e-config
+    if: needs.e2e-config.outputs.enabled == 'true' && github.event_name != 'pull_request_target'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: data/models
+          key: e2e-models-${{ hashFiles('e2e/koemoji.env', 'scripts/download-models.sh', 'app/src/main/java/koemoji/asr/Models.java', 'app/src/main/java/koemoji/asr/SherpaEngine.java') }}
+          lookup-only: true
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          IFS=, read -ra engines <<< "$(sed -n 's/^ASR_ENGINES=//p' e2e/koemoji.env)"
+          scripts/download-models.sh "${engines[@]}"
+      - if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: data/models
+          key: e2e-models-${{ hashFiles('e2e/koemoji.env', 'scripts/download-models.sh', 'app/src/main/java/koemoji/asr/Models.java', 'app/src/main/java/koemoji/asr/SherpaEngine.java') }}
 
   e2e:
     name: Real Discord E2E
-    needs: [e2e-gate, e2e-config]
-    if: needs.e2e-gate.result == 'success' && needs.e2e-config.outputs.enabled == 'true'
+    needs: [e2e-gate, e2e-config, e2e-models]
+    # e2e-models は pull_request_target では skipped になる。それ以外では、キャッシュの用意に失敗したら動かさない
+    if: ${{ !cancelled() && needs.e2e-gate.result == 'success' && needs.e2e-config.outputs.enabled == 'true' && contains(fromJSON('["success","skipped"]'), needs.e2e-models.result) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30  # 暫定値。PoC でジョブ全体の所要時間を測って見直す
     environment: e2e
@@ -125,7 +154,7 @@ jobs:
           persist-credentials: false
       # pull_request_target のキャッシュはベースブランチのスコープに書かれ、シークレットを使う後の実行が読む。
       # 承認後に動く fork のコードに書き換えられないよう、pull_request_target ではキャッシュを読むだけにする。
-      # モデルは実行ごとにダウンロードする: fork のコードをチェックアウトする式と同じジョブで actions/cache に書くと、キャッシュ汚染として CodeQL に検出される。
+      # モデルのキャッシュは e2e-models ジョブが保存する。ここでは読むだけで、なければ koemoji が起動時にダウンロードする。
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: 25
@@ -141,6 +170,10 @@ jobs:
           platforms: linux/amd64
           cache-from: type=gha
           cache-to: ${{ github.event_name != 'pull_request_target' && 'type=gha,mode=max' || '' }}
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: data/models
+          key: e2e-models-${{ hashFiles('e2e/koemoji.env', 'scripts/download-models.sh', 'app/src/main/java/koemoji/asr/Models.java', 'app/src/main/java/koemoji/asr/SherpaEngine.java') }}
       - name: Run the E2E scenario
         run: e2e/run.sh
         env:
@@ -149,7 +182,7 @@ jobs:
           E2E_GUILD_ID: ${{ vars.E2E_GUILD_ID }}
           E2E_VOICE_CHANNEL_ID: ${{ vars.E2E_VOICE_CHANNEL_ID }}
           E2E_VOICE_CHANNEL_2_ID: ${{ vars.E2E_VOICE_CHANNEL_2_ID }}
-          E2E_TEXT_CHANNEL_ID: ${{ vars.E2E_TEXT_CHANNEL_ID }}
+          E2E_ENGINE_CHANNELS: ${{ vars.E2E_ENGINE_CHANNELS }}
           E2E_KOEMOJI_USER_ID: ${{ vars.E2E_KOEMOJI_USER_ID }}
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -166,5 +199,5 @@ jobs:
           E2E_GUILD_ID: ${{ vars.E2E_GUILD_ID }}
           E2E_VOICE_CHANNEL_ID: ${{ vars.E2E_VOICE_CHANNEL_ID }}
           E2E_VOICE_CHANNEL_2_ID: ${{ vars.E2E_VOICE_CHANNEL_2_ID }}
-          E2E_TEXT_CHANNEL_ID: ${{ vars.E2E_TEXT_CHANNEL_ID }}
+          E2E_ENGINE_CHANNELS: ${{ vars.E2E_ENGINE_CHANNELS }}
           E2E_KOEMOJI_USER_ID: ${{ vars.E2E_KOEMOJI_USER_ID }}

@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.events.message.MessageReceivedEvent;
@@ -22,42 +23,58 @@ import net.dv8tion.jda.api.hooks.ListenerAdapter;
 final class Transcripts extends ListenerAdapter {
   static final Duration SETTLE = Duration.ofSeconds(5);
 
-  private record Post(long id, String content, Instant touchedAt) {}
+  private record Post(long id, long channelId, String content, Instant touchedAt) {}
 
-  private record Event(long id, String content, Instant at) {}
+  private record Event(long id, long channelId, String content, Instant at) {}
 
-  private final long channelId;
+  private final Set<Long> channelIds;
   private final long koemojiId;
+  private final Duration settle;
   private final Map<Long, Post> posts = new ConcurrentHashMap<>();
   private final List<Event> history = new ArrayList<>();
 
-  Transcripts(long channelId, long koemojiId) { this.channelId = channelId; this.koemojiId = koemojiId; }
+  Transcripts(Set<Long> channelIds, long koemojiId) { this(channelIds, koemojiId, SETTLE); }
+
+  Transcripts(Set<Long> channelIds, long koemojiId, Duration settle) {
+    this.channelIds = Set.copyOf(channelIds);
+    this.koemojiId = koemojiId;
+    this.settle = settle;
+  }
 
   @Override public void onMessageReceived(MessageReceivedEvent e) { accept(e.getMessage()); }
 
   @Override public void onMessageUpdate(MessageUpdateEvent e) { accept(e.getMessage()); }
 
-  private void accept(Message m) {
-    if (m.getChannelIdLong() != channelId || m.getAuthor().getIdLong() != koemojiId) return;
-    var post = new Post(m.getIdLong(), m.getContentRaw(), Instant.now());
+  private void accept(Message m) { record(m.getIdLong(), m.getChannelIdLong(), m.getAuthor().getIdLong(), m.getContentRaw()); }
+
+  /** koemoji が対象のチャンネルへ投稿または編集した内容を記録する。 */
+  void record(long messageId, long channelId, long authorId, String content) {
+    if (!channelIds.contains(channelId) || authorId != koemojiId) return;
+    var post = new Post(messageId, channelId, content, Instant.now());
     posts.put(post.id(), post);
-    synchronized (history) { history.add(new Event(post.id(), post.content(), post.touchedAt())); }
+    synchronized (history) { history.add(new Event(post.id(), post.channelId(), post.content(), post.touchedAt())); }
   }
 
   /**
-   * since 以降に届いた(作成または編集された)投稿のうち Judge を満たすものが、SETTLE の間、変わらなくなるまで待つ。
-   * timeout までに安定しなければ、そのときの最新内容で判定する。
+   * since 以降に届いた(作成または編集された)投稿のうち Judge を満たすものが、すべての対象チャンネルにできて、settle の間、変わらなくなるまで待つ。
+   * timeout までに安定しなければ、そのときの最新内容で判定する。戻り値は、Judge を満たす投稿がなかったチャンネルの ID(空なら成功)。
    */
-  boolean await(Instant since, Duration timeout) throws InterruptedException {
+  List<Long> await(Instant since, Duration timeout) throws InterruptedException {
     Instant end = Instant.now().plus(timeout);
     while (true) {
-      Optional<Post> best = posts.values().stream()
-          .filter(p -> !p.touchedAt().isBefore(since) && Judge.passes(p.content()))
-          .max(java.util.Comparator.comparing(Post::touchedAt));
       Instant now = Instant.now();
-      if (best.isPresent() && Duration.between(best.get().touchedAt(), now).compareTo(SETTLE) >= 0) return true;
-      if (!now.isBefore(end)) return best.isPresent();
-      Thread.sleep(250);
+      var missing = new ArrayList<Long>();
+      boolean settled = true;
+      for (long channelId : channelIds) {
+        Optional<Post> best = posts.values().stream()
+            .filter(p -> p.channelId() == channelId && !p.touchedAt().isBefore(since) && Judge.passes(p.content()))
+            .max(java.util.Comparator.comparing(Post::touchedAt));
+        if (best.isEmpty()) { missing.add(channelId); settled = false; }
+        else if (Duration.between(best.get().touchedAt(), now).compareTo(settle) < 0) settled = false;
+      }
+      if (settled) return List.of();
+      if (!now.isBefore(end)) return missing;
+      Thread.sleep(50);
     }
   }
 
@@ -67,7 +84,7 @@ final class Transcripts extends ListenerAdapter {
     synchronized (history) {
       for (int i = 0; i < history.size(); i++) {
         var e = history.get(i);
-        sb.append("  {\"messageId\":").append(e.id()).append(",\"at\":\"").append(e.at()).append("\",\"content\":\"")
+        sb.append("  {\"messageId\":").append(e.id()).append(",\"channelId\":").append(e.channelId()).append(",\"at\":\"").append(e.at()).append("\",\"content\":\"")
             .append(escape(e.content())).append("\"}").append(i + 1 < history.size() ? "," : "").append('\n');
       }
     }

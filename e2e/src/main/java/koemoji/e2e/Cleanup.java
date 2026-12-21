@@ -18,6 +18,18 @@ final class Cleanup {
 
   private Cleanup() {}
 
+  private static void purge(net.dv8tion.jda.api.entities.Guild guild, GuildMessageChannel channel, long koemoji, long self) throws Exception {
+    if (channel == null) { log.warn("cleanup: a transcript channel is not visible"); return; }
+    if (!guild.getSelfMember().hasPermission(channel, Permission.MESSAGE_MANAGE)) {
+      log.warn("cleanup: no MESSAGE_MANAGE on a transcript channel, leaving the posts");
+      return;
+    }
+    List<Message> mine = channel.getIterableHistory().takeAsync(100).get(30, TimeUnit.SECONDS).stream()
+        .filter(m -> m.getAuthor().getIdLong() == koemoji || m.getAuthor().getIdLong() == self).toList();
+    if (!mine.isEmpty()) CompletableFuture.allOf(channel.purgeMessages(mine).toArray(new CompletableFuture[0])).get(30, TimeUnit.SECONDS);
+    log.info("cleanup: removed {} posts", mine.size());
+  }
+
   static void run(Env env) {
     JDA jda = null;
     try {
@@ -25,17 +37,8 @@ final class Cleanup {
       var guild = jda.getGuildById(env.getLong("E2E_GUILD_ID"));
       if (guild == null) { log.warn("cleanup: the speaker bot cannot see the guild"); return; }
       jda.getDirectAudioController().disconnect(guild);
-      var channel = guild.getChannelById(GuildMessageChannel.class, env.getLong("E2E_TEXT_CHANNEL_ID"));
-      if (channel == null) { log.warn("cleanup: the transcript channel is not visible"); return; }
-      if (!guild.getSelfMember().hasPermission(channel, Permission.MESSAGE_MANAGE)) {
-        log.warn("cleanup: no MESSAGE_MANAGE on the transcript channel, leaving the posts");
-        return;
-      }
       long koemoji = env.getLong("E2E_KOEMOJI_USER_ID"), self = jda.getSelfUser().getIdLong();
-      List<Message> mine = channel.getIterableHistory().takeAsync(100).get(30, TimeUnit.SECONDS).stream()
-          .filter(m -> m.getAuthor().getIdLong() == koemoji || m.getAuthor().getIdLong() == self).toList();
-      if (!mine.isEmpty()) CompletableFuture.allOf(channel.purgeMessages(mine).toArray(new CompletableFuture[0])).get(30, TimeUnit.SECONDS);
-      log.info("cleanup: removed {} posts", mine.size());
+      for (long id : env.engineChannels().values()) purge(guild, guild.getChannelById(GuildMessageChannel.class, id), koemoji, self);
     } catch (Exception e) {
       log.warn("cleanup failed: {}", e.toString());
     } finally {

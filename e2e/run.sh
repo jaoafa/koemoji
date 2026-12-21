@@ -2,8 +2,8 @@
 # 実 Discord の E2E テストを実行する。
 #   e2e/run.sh          koemoji を起動し、発話側のシナリオを走らせ、停止後の状態まで確認する
 #   e2e/run.sh cleanup  前回の実行の残りを掃除する(CI では always() で呼ぶ)
-# 必要な環境変数: E2E_KOEMOJI_TOKEN、E2E_SPEAKER_TOKEN、E2E_GUILD_ID、E2E_VOICE_CHANNEL_ID、E2E_VOICE_CHANNEL_2_ID(任意。なければチャンネル移動の手順を飛ばす)、E2E_TEXT_CHANNEL_ID、E2E_KOEMOJI_USER_ID
-# ローカルでは、リポジトリ直下の .env の DISCORD_E2E_*(APP_TOKEN、SPEAKER_TOKEN、GUILD_ID、VOICE_CHANNEL_ID、VOICE_CHANNEL_2_ID、TEXT_CHANNEL_ID、KOEMOJI_USER_ID)も読む
+# 必要な環境変数: E2E_KOEMOJI_TOKEN、E2E_SPEAKER_TOKEN、E2E_GUILD_ID、E2E_VOICE_CHANNEL_ID、E2E_VOICE_CHANNEL_2_ID(任意。なければチャンネル移動の手順を飛ばす)、E2E_ENGINE_CHANNELS(エンジン名:文字起こし先のチャンネル ID のカンマ区切り。ASR_ENGINES と同じ集合)、E2E_KOEMOJI_USER_ID
+# ローカルでは、リポジトリ直下の .env の DISCORD_E2E_*(APP_TOKEN、SPEAKER_TOKEN、GUILD_ID、VOICE_CHANNEL_ID、VOICE_CHANNEL_2_ID、ENGINE_CHANNELS、KOEMOJI_USER_ID)も読む
 # 前提: e2e/target/koemoji-e2e.jar(mvn -Pe2e -pl e2e -am package)と、Docker イメージ koemoji:e2e(KOEMOJI_IMAGE で変更できる)
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -29,17 +29,18 @@ if [ -n "$env_file" ] && [ -f "$env_file" ]; then
   dotenv E2E_GUILD_ID DISCORD_E2E_GUILD_ID
   dotenv E2E_VOICE_CHANNEL_ID DISCORD_E2E_VOICE_CHANNEL_ID
   dotenv E2E_VOICE_CHANNEL_2_ID DISCORD_E2E_VOICE_CHANNEL_2_ID
-  dotenv E2E_TEXT_CHANNEL_ID DISCORD_E2E_TEXT_CHANNEL_ID
+  dotenv E2E_ENGINE_CHANNELS DISCORD_E2E_ENGINE_CHANNELS
   dotenv E2E_KOEMOJI_USER_ID DISCORD_E2E_KOEMOJI_USER_ID
 fi
 
 # 必須の設定が欠けていたら、飛ばさずに失敗させる(CI では、設定がなければジョブごと skipped になるので、ここへは来ない)。
-for name in E2E_KOEMOJI_TOKEN E2E_SPEAKER_TOKEN E2E_GUILD_ID E2E_VOICE_CHANNEL_ID E2E_TEXT_CHANNEL_ID E2E_KOEMOJI_USER_ID; do
+for name in E2E_KOEMOJI_TOKEN E2E_SPEAKER_TOKEN E2E_GUILD_ID E2E_VOICE_CHANNEL_ID E2E_ENGINE_CHANNELS E2E_KOEMOJI_USER_ID; do
   if [ -z "${!name:-}" ]; then echo "::error::$name is required" >&2; exit 1; fi
 done
 
 export E2E_DATA_DIR="${E2E_DATA_DIR:-$(mktemp -d)}"
-export E2E_MODELS_DIR="${E2E_MODELS_DIR:-$PWD/e2e/.cache/models}"
+# 既定は data/models(README の開発手順や scripts/download-models.sh と同じ)。CI ではここをキャッシュする
+export E2E_MODELS_DIR="${E2E_MODELS_DIR:-$PWD/data/models}"
 mkdir -p "$E2E_MODELS_DIR" e2e/out
 compose=(docker compose -f e2e/compose.yaml)
 speaker=(java --enable-native-access=ALL-UNNAMED -jar e2e/target/koemoji-e2e.jar)
@@ -93,10 +94,10 @@ echo "step 0: start koemoji in E2E mode"
 wait_for_log 'e2e: registered' 300
 wait_for_log 'e2e: joining voice channel' 60
 
-# E2E モードの参加と登録はモデルの取得より先に済むので、音声認識の準備ができるまで待つ(初回はモデルをダウンロードする)
-deadline=$((SECONDS + 300))
+# E2E モードの参加と登録はモデルの取得より先に済むので、音声認識の準備ができるまで待つ(初回は全エンジンのモデルをダウンロードする)
+deadline=$((SECONDS + 600))
 until "${compose[@]}" exec -T koemoji java -cp /app/koemoji.jar koemoji.HealthCheck >/dev/null 2>&1; do
-  [ "$SECONDS" -lt "$deadline" ] || fail "koemoji did not become healthy within 300s"
+  [ "$SECONDS" -lt "$deadline" ] || fail "koemoji did not become healthy within 600s"
   sleep 5
 done
 

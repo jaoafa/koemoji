@@ -9,12 +9,18 @@
 
 ## 判定語
 
-判定は `e2e/src/main/java/koemoji/e2e/Judge.java` にあります。判定語は「今日」「天気」「公園」「散歩」で、3 個以上が含まれれば合格です。
+判定は `e2e/src/main/java/koemoji/e2e/Judge.java` にあります。判定語は「今日」「天気」「公園」「散歩」で、3 個以上が含まれれば合格です。全エンジンに同じ判定を使います。
 
 ## 認識結果の記録
 
-本番と同じ `UserPipeline` と `Worker` の経路で、SenseVoice(int8、`sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17`、sherpa-onnx 2.0.4)に通した結果です。10 回とも次の同一の文字列になりました。
+本番と同じ `UserPipeline` と `Worker` の経路で、E2E の対象の 3 エンジン(sherpa-onnx 2.0.4)に通した結果です。SenseVoice は 10 回、reazon-ja と parakeet-ja は 3 回とも、それぞれ次の同一の文字列になりました。
 
-> 今日はとても良い天気ですので、公園へ散歩に行きます。
+| エンジン | 認識結果 |
+|---|---|
+| `sensevoice`(int8、`sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17`) | 今日はとても良い天気ですので、公園へ散歩に行きます。 |
+| `reazon-ja`(`sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01`) | とてもよい天気ですので公園へ散歩に行きます |
+| `parakeet-ja`(int8、`sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8`) | きょうはとてもよい天気ですので公園へ散歩にきます |
+
+エンジンによって表記が違い、「今日」を含むのは SenseVoice だけです。判定語のうち「天気」「公園」「散歩」は 3 エンジンすべてに含まれるので、3 個以上という閾値でどのエンジンも通ります。
 
 モデルや sherpa の版を変えたときは、この確認をやり直し、判定語が通ることを確かめてください。作り直しは人の作業です。依存更新の PR の中では行いません。

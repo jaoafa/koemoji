@@ -309,7 +309,8 @@ class ConfigTest {
     assertTrue(assertThrows(NumberFormatException.class, () -> of(Map.of("VAD_THRESHOLD", "high"))).getMessage().contains("VAD_THRESHOLD"));
   }
 
-  private static final Map<String, String> E2E_IDS = Map.of("E2E_GUILD_ID", "1", "E2E_VOICE_CHANNEL_ID", "2", "E2E_TEXT_CHANNEL_ID", "3");
+  private static final Map<String, String> E2E_IDS = Map.of(
+      "E2E_GUILD_ID", "1", "E2E_VOICE_CHANNEL_ID", "2", "E2E_ENGINE_CHANNELS", "sensevoice:3,reazon-ja:4");
 
   private static Map<String, String> with(Map<String, String> base, String key, String value) {
     var m = new java.util.HashMap<>(base);
@@ -324,9 +325,11 @@ class ConfigTest {
     assertThrows(IllegalArgumentException.class, () -> of(Map.of("E2E_MODE", "yes")));
   }
 
-  @Test void e2eReadsTheTargetIds() {
+  @Test void e2eReadsTheTargetAndTheChannelOfEachEngine() {
     var t = of(with(E2E_IDS, "E2E_MODE", "true")).e2e().orElseThrow();
-    assertEquals(new Config.E2eTarget(1, 2, 3), t);
+    assertEquals(1, t.guildId());
+    assertEquals(2, t.voiceChannelId());
+    assertEquals(Map.of("sensevoice", 3L, "reazon-ja", 4L), t.engineChannels());
   }
 
   @Test void e2eRequiresEveryIdAndNamesOnlyTheKey() {
@@ -339,5 +342,7 @@ class ConfigTest {
     var e = assertThrows(NumberFormatException.class, () -> of(with(with(E2E_IDS, "E2E_MODE", "true"), "E2E_GUILD_ID", "secret-value")));
     assertTrue(e.getMessage().contains("E2E_GUILD_ID"));
     assertFalse(e.getMessage().contains("secret-value"));
+    var bad = with(with(E2E_IDS, "E2E_MODE", "true"), "E2E_ENGINE_CHANNELS", "sensevoice:abc");
+    assertTrue(assertThrows(NumberFormatException.class, () -> of(bad)).getMessage().contains("E2E_ENGINE_CHANNELS"));
   }
 }
