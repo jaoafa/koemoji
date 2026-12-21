@@ -3,6 +3,16 @@
     "github>book000/templates//renovate/base",
     "docker:pinDigests"
   ],
+  "packageRules": [
+    {
+      "description": "jdave 0.1.9 では libdave が ERROR を出すため、0.1.8 に固定する。外すときは E2E で libdave の ERROR が出ないことを確かめる",
+      "matchPackageNames": [
+        "club.minnced:jdave-api",
+        "club.minnced:jdave-native-linux-x86-64"
+      ],
+      "enabled": false
+    }
+  ],
   "customManagers": [
     {
       "customType": "regex",

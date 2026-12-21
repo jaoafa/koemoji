@@ -19,6 +19,18 @@ class ConfigTest {
     assertEquals(300, c.minUtteranceMs());
   }
 
+  @Test void includeBotsAcceptsOnlyTrueOrFalse() {
+    assertTrue(of(Map.of("INCLUDE_BOTS", "TRUE")).includeBots());
+    assertFalse(of(Map.of("INCLUDE_BOTS", "false")).includeBots());
+    assertEquals("INCLUDE_BOTS must be true or false: yes",
+        assertThrows(IllegalArgumentException.class, () -> of(Map.of("INCLUDE_BOTS", "yes"))).getMessage());
+  }
+
+  @Test void toStringHidesEveryField() {
+    var c = of(Map.of("DISCORD_TOKEN", "tok-secret", "UPDATE_CONTROL_SECRET", "upd-secret"));
+    assertEquals("Config[redacted]", c.toString());
+  }
+
   @Test void queueAgeThresholdsDefaultAndAcceptZeroToDisable() {
     var defaults = of(Map.of());
     assertEquals(1800, defaults.healthMaxQueueAgeSec());

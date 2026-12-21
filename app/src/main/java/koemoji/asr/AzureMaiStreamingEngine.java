@@ -89,7 +89,7 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
     return URI.create("wss://" + u.getRawAuthority() + "/mai/v1/realtime?intent=transcription");
   }
 
-  @Override public Capabilities capabilities() { return new Capabilities(NAME, true, 30, true); }
+  @Override public Capabilities capabilities() { return new Capabilities(NAME, true, MAX_INPUT_SECONDS, true); }
 
   @Override public Result recognizePartial(float[] s) { return recognizePartial(null, s); }
   @Override public Result recognizeFinal(float[] s) { return recognizeFinal(null, s); }

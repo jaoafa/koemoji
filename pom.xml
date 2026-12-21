@@ -13,6 +13,7 @@
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
     <!-- not on Maven Central: scripts/install-sherpa.sh installs these from the GitHub release -->
     <sherpa.version>2.0.4</sherpa.version>
+    <!-- 0.1.9 は libdave が ERROR を出すので上げない。外すときは E2E で libdave の ERROR が出ないことを確かめ、renovate.json の packageRules も外す -->
     <jdave.version>0.1.8</jdave.version>
   </properties>
   <dependencyManagement>
