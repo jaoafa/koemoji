@@ -7,13 +7,15 @@ COPY pom.xml .
 COPY scripts/install-sherpa.sh scripts/install-sherpa.sh
 COPY patches/sherpa-confidence.patch patches/sherpa-confidence.patch
 RUN scripts/install-sherpa.sh
-COPY src src
-RUN mvn -q -B package -DskipTests
+COPY app/pom.xml app/pom.xml
+RUN mvn -q -B -pl app -am dependency:go-offline
+COPY app/src app/src
+RUN mvn -q -B -pl app -am package -DskipTests
 
 FROM eclipse-temurin:25.0.5.1_2-jre@sha256:4ed132f6832e9804b123e89a849a7b4502756ae64a4ee08ebab939d9d5d0a9fa
 ARG APPLICATION_VERSION=0.0.0
 ARG GIT_REVISION=unknown
-COPY --from=build /src/target/koemoji.jar /app/koemoji.jar
+COPY --from=build /src/app/target/koemoji.jar /app/koemoji.jar
 LABEL org.opencontainers.image.version=$APPLICATION_VERSION \
       org.opencontainers.image.revision=$GIT_REVISION
 # モデルは初回起動時に /data/models へダウンロードされる (/data ボリュームで永続化される)

@@ -30,9 +30,10 @@ cmake --build "$tmp/build" --parallel 2
 cmake --install "$tmp/build"
 
 mvn -q -B -f "$tmp/source/sherpa-onnx/java-api/pom.xml" -DskipTests package
-mvn -q -B install:install-file \
+# install-file はリポジトリの pom を読まないよう $tmp で実行する (Docker のこの層には app/pom.xml がなく、ルートの pom が宣言する app モジュールを解決できない)。
+(cd "$tmp" && mvn -q -B install:install-file \
   -Dfile="$tmp/source/sherpa-onnx/java-api/target/sherpa-onnx-jvm-$V.jar" \
-  -DgroupId=com.k2fsa.sherpa.onnx -DartifactId=sherpa-onnx-jvm -Dversion="$V" -Dpackaging=jar
+  -DgroupId=com.k2fsa.sherpa.onnx -DartifactId=sherpa-onnx-jvm -Dversion="$V" -Dpackaging=jar)
 
 curl -fsSL -o "$tmp/native.jar" "https://github.com/k2-fsa/sherpa-onnx/releases/download/v$V/sherpa-onnx-native-lib-linux-x64-$V.jar"
 mkdir "$tmp/native"
@@ -40,6 +41,6 @@ jar xf "$tmp/native.jar" -C "$tmp/native"
 install -m 0644 "$tmp/install/lib/libsherpa-onnx-jni.so" \
   "$tmp/native/sherpa-onnx/native/linux-x64/libsherpa-onnx-jni.so"
 jar uf "$tmp/native.jar" -C "$tmp/native" sherpa-onnx/native/linux-x64/libsherpa-onnx-jni.so
-mvn -q -B install:install-file \
+(cd "$tmp" && mvn -q -B install:install-file \
   -Dfile="$tmp/native.jar" \
-  -DgroupId=com.k2fsa.sherpa.onnx -DartifactId=sherpa-onnx-native-lib-linux-x64 -Dversion="$V" -Dpackaging=jar
+  -DgroupId=com.k2fsa.sherpa.onnx -DartifactId=sherpa-onnx-native-lib-linux-x64 -Dversion="$V" -Dpackaging=jar)
