@@ -63,6 +63,21 @@ class OpsTest {
     throw new AssertionError(name + " not found in:\n" + body);
   }
 
+  @Test void metricsExposeDaveDecryptFailuresPerSource() throws Exception {
+    var c = config(java.util.Map.of("MODE", "capture"));
+    var db = new Db(c);
+    var ctx = new ch.qos.logback.classic.LoggerContext();
+    new DaveDecryptFailures().decide(null, ctx.getLogger("club.minnced.discord.jdave.DaveDecryptor"),
+        ch.qos.logback.classic.Level.WARN, "Decrypt failed with error code {}", new Object[] {3}, null);
+    String body = Ops.metrics(db, List.of("sensevoice"), System.currentTimeMillis());
+    assertTrue(body.contains("# TYPE koemoji_dave_decrypt_failures_total counter\n"));
+    assertEquals((double) DaveDecryptFailures.count("dave_decryptor"),
+        metricValue(body, "koemoji_dave_decrypt_failures_total{source=\"dave_decryptor\"}"));
+    assertEquals((double) DaveDecryptFailures.count("audio_packet"),
+        metricValue(body, "koemoji_dave_decrypt_failures_total{source=\"audio_packet\"}"));
+    assertTrue(metricValue(body, "koemoji_dave_decrypt_failures_total{source=\"dave_decryptor\"}") >= 1.0);
+  }
+
   @Test void metricsExposeOldestQueuedAgePerEngineAndZeroForIdleConfiguredEngines() throws Exception {
     var c = config(java.util.Map.of("MODE", "capture"));
     var db = new Db(c);

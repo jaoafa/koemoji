@@ -8,6 +8,9 @@ import java.util.TreeSet;
 
 /** 差し替え可能な ASR バックエンド。サンプルは 16 kHz モノラルで、[-1, 1] の float。 */
 public interface AsrEngine extends AutoCloseable {
+  /** ASR エンジンが 1 回に受け付ける入力の長さの上限(秒)。 */
+  int MAX_INPUT_SECONDS = 30;
+
   record Result(String text, double logProbabilitySum, int scoredTokenCount) {}
 
   record Capabilities(String name, boolean nativeStreaming, int maxInputSeconds, boolean punctuation) {}

@@ -55,12 +55,12 @@ Discord 上で、文字起こしを投稿したいテキストチャンネルで
 | `DISCORD_TOKEN` | (必須) | Bot のトークン |
 | `UPDATE_CONTROL_SECRET` | (空) | updater とアプリ間の更新制御 API 認証に使う共有 secret。空の場合は自動更新を無効にします |
 | `MODE` | `all` | `all`、`capture`、`worker` のいずれか。分けるとワーカーだけをスケールできます。両者は `QUEUE_DB` と `AUDIO_DIR` を共有します |
-| `ASR_ENGINES` | `sensevoice` | すべての発話を送るエンジン(カンマ区切り) |
+| `ASR_ENGINES` | `sensevoice` | すべての発話を送るエンジン(カンマ区切り。同じエンジンを 2 回書くと起動時にエラーになります) |
 | `MESSAGE_FORMAT` | `` `{user}`: `{text}` `` | 投稿メッセージの書式。`{user}`、`{text}`、`{engine}` が使えます。同じ投稿先 channel を使う engine が複数あり、書式に `{engine}` が無い場合は先頭に `[engine 名] ` が付きます |
 | `WORKER_ENGINES` | `ASR_ENGINES` と同じ | 1 エントリにつきワーカースレッドを 1 つ起動します。`name:N` で N 個 |
-| `ASR_THREADS` | `4` | ワーカー 1 つあたりの ONNX スレッド数 |
+| `ASR_THREADS` | `4` | ワーカー 1 つあたりの ONNX スレッド数(1 以上) |
 | `ASR_LANGUAGE` | `ja` | SenseVoice / Whisper への言語ヒント(空なら自動判定) |
-| `INCLUDE_BOTS` | `true` | 他の bot の音声も文字起こしする |
+| `INCLUDE_BOTS` | `true` | 他の bot の音声も文字起こしする(`true` か `false` のみ) |
 | `HEALTH_PORT` | `8080` | `/health` と `/metrics` の HTTP ポート(`0` で無効。無効のときは Docker の `HEALTHCHECK` も常に成功します) |
 | `HEALTH_MAX_QUEUE_AGE_SEC` | `1800` | worker を持つプロセスで、担当エンジンの queued ジョブが最も古いものでもこの秒数を超えて待っていたら、`/health` が 503 を返します(`0` で無効) |
 | `QUEUE_STALL_WARN_SEC` | `300` | queued ジョブがこの秒数を超えて待っているエンジンについて、60 秒ごとに WARN ログを出します(`0` で無効) |
@@ -109,14 +109,14 @@ Discord 上で、文字起こしを投稿したいテキストチャンネルで
 | `ASR_MIN_PEAK` | `0.05` | 発話全体の最大振幅(絶対値、0 以上 1 以下)がこの値未満の発話は、認識せずに破棄して投稿しません。`0` で無効です |
 | `ASR_MIN_AVG_LOG_PROB_BY_ENGINE` | (空) | エンジン別の、確信度のしきい値(平均対数確率)。`name:value` のカンマ区切りで、`value` は有限の 0 以下の数、例は `reazon-ja:-0.5`。しきい値を下回る出力は、そのエンジンの結果だけ破棄します。確信度が得られるのは `reazon-ja`、`reazon-ja-en`、`parakeet-ja`、`sensevoice`、`dolphin-small` です。空なら無効です |
 | `ASR_SENSEVOICE_ITN` | `true` | sensevoice の逆テキスト正規化(`true`、`false`)。`false` にすると句読点が付かなくなります。他のエンジンには影響しません |
-| `PARTIAL_INTERVAL_MS` | `2000` | partial 認識の間隔 |
+| `PARTIAL_INTERVAL_MS` | `2000` | partial 認識の間隔(1 以上) |
 | `ASR_PARTIAL_MS_BY_ENGINE` | `azure-mai-transcribe-2:500` | エンジンごとの partial 認識の間隔(`name:ms`、カンマ区切り)。書いていないエンジンは `PARTIAL_INTERVAL_MS` を使います |
-| `MAX_UTTERANCE_MS` | `30000` | この長さで発話を確定し、続きを新しい発話として扱います |
-| `VAD_THRESHOLD` | `0.5` | Silero の発話確率のしきい値 |
-| `VAD_START_MS` / `VAD_END_SILENCE_MS` / `VAD_PREROLL_MS` | `96` / `1000` / `320` | 発話開始とみなす連続長、発話終了とみなす無音長、開始検出より前に残しておく音声の長さ |
-| `MIN_UTTERANCE_MS` | `300` | これより短い発話は捨てます |
+| `MAX_UTTERANCE_MS` | `30000` | この長さで発話を確定し、続きを新しい発話として扱います(1 以上 30000 以下。エンジンが受け付ける入力は 30 秒までなので、それを超える値は起動時にエラーになります) |
+| `VAD_THRESHOLD` | `0.5` | Silero の発話確率のしきい値(0 以上 1 以下) |
+| `VAD_START_MS` / `VAD_END_SILENCE_MS` / `VAD_PREROLL_MS` | `96` / `1000` / `320` | 発話開始とみなす連続長、発話終了とみなす無音長、開始検出より前に残しておく音声の長さ(`VAD_END_SILENCE_MS` は 1 以上、`VAD_START_MS` と `VAD_PREROLL_MS` は 0 以上) |
+| `MIN_UTTERANCE_MS` | `300` | これより短い発話は捨てます(0 以上。`0` で捨てません) |
 | `AUDIO_TTL_MIN` / `FAILED_AUDIO_TTL_MIN` | `30` / `1440` | すべての final が確定してから、音声を削除するまでの時間 |
-| `RETRY_MAX` / `RETRY_BACKOFF_MS` | `5` / `2000` | final ジョブの再試行回数と、指数バックオフの基準時間 |
+| `RETRY_MAX` / `RETRY_BACKOFF_MS` | `5` / `2000` | final ジョブの再試行回数(0 以上。`0` で再試行しません)と、指数バックオフの基準時間 |
 
 ASR に渡す前の音声には、正規化、パディングの順に処理を適用します。partial と final のどちらにも同じ処理がかかります。RMS が `ASR_NORMALIZE_SILENCE_DBFS`(既定 -60 dBFS)未満の音声は、ノイズから誤った文字が出るのを避けるため、正規化しても増幅しません。
 
@@ -198,7 +198,7 @@ docker compose run --rm koemoji replay \
 ## 運用
 
 - `/health` は、Discord に接続済み(capture)かつ、設定した全ワーカースレッドが生存(worker)のときだけ 200 を返します。Docker の `HEALTHCHECK` がこれを呼びます。worker を持つプロセスでは、担当エンジンの queued ジョブの最大年齢が `HEALTH_MAX_QUEUE_AGE_SEC` を超えたときも 503 を返します。capture のみのプロセスはキューの滞留を見ません。キューの読み取りに失敗したときは、一時的な `SQLITE_BUSY` で unhealthy にしないよう、この判定を飛ばします。
-- `/metrics` は Prometheus 形式で、`koemoji_jobs{engine,status}`(キューの深さと結果)、`koemoji_workers_alive`、エンジンごとの認識回数と所要時間を返します。加えて、エンジンごとに `koemoji_oldest_queued_age_seconds`(最も古い queued ジョブの年齢。無ければ `0`)と、`koemoji_jobs_failed_5m`(直近 5 分に失敗したジョブ数)を返します。失敗ジョブの行は `FAILED_AUDIO_TTL_MIN` が過ぎると消えるため、`koemoji_jobs_failed_5m` は `FAILED_AUDIO_TTL_MIN` が 5 分以上であることを前提にしています。`JOB_START_WAIT_WARN_SEC` が 1 以上のときは、エンジンごとに `koemoji_jobs_slow_start_5m`(直近 5 分に開始したジョブのうち、実行可能になってから `JOB_START_WAIT_WARN_SEC` を超えて待ったものの数)も返します。再試行のバックオフは待ちに数えません。worker の停止で `processing` から戻されたジョブは、最初の受付からの待ちとして数えます。開始された時点で、`job <ジョブ ID> engine <engine> utterance <発話 ID> waited <N> ms before start (> <M> s)` という WARN も worker のログに出ます。
+- `/metrics` は Prometheus 形式で、`koemoji_jobs{engine,status}`(キューの深さと結果)、`koemoji_workers_alive`、エンジンごとの認識回数と所要時間を返します。加えて、エンジンごとに `koemoji_oldest_queued_age_seconds`(最も古い queued ジョブの年齢。無ければ `0`)と、`koemoji_jobs_failed_5m`(直近 5 分に失敗したジョブ数)を返します。失敗ジョブの行は `FAILED_AUDIO_TTL_MIN` が過ぎると消えるため、`koemoji_jobs_failed_5m` は `FAILED_AUDIO_TTL_MIN` が 5 分以上であることを前提にしています。`JOB_START_WAIT_WARN_SEC` が 1 以上のときは、エンジンごとに `koemoji_jobs_slow_start_5m`(直近 5 分に開始したジョブのうち、実行可能になってから `JOB_START_WAIT_WARN_SEC` を超えて待ったものの数)も返します。再試行のバックオフは待ちに数えません。worker の停止で `processing` から戻されたジョブは、最初の受付からの待ちとして数えます。開始された時点で、`job <ジョブ ID> engine <engine> utterance <発話 ID> waited <N> ms before start (> <M> s)` という WARN も worker のログに出ます。DAVE の復号失敗は、`koemoji_dave_decrypt_failures_total{source}`(counter。`source` は `dave_decryptor` と `audio_packet`)に数えます。復号失敗の WARN は他の WARN を埋めるほど多いため、ログには出さず(ERROR 未満は抑止)、この系列だけで観測します。値はプロセスの再起動で `0` に戻り、capture を持たないプロセスでは常に `0` です。
 - `HEALTH_PORT` は compose では `expose` のみで、ホストには公開されません。Prometheus などで外部から取得するときは、同じネットワークに参加させるか、公開する範囲を管理者が決めてください。
 - キューの滞留は、Prometheus と Alertmanager では次のようなルールで検知できます。ログ監視なら、`queue stalled: engine=<engine> oldest queued <N>s > <M>s` という WARN を対象にします。
 

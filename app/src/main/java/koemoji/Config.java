@@ -39,6 +39,9 @@ public record Config(
   /** 続きの音声を送るだけで、間隔を短くしても負荷が増えないエンジン。 */
   private static final Map<String, Integer> DEFAULT_PARTIAL_MS_BY_ENGINE = Map.of(AzureMaiStreamingEngine.NAME, 500);
 
+  /** token と updateSecret が将来のログ出力で漏れないよう、フィールドを増やしても中身は出さない。 */
+  @Override public String toString() { return "Config[redacted]"; }
+
   public static Config fromEnv() { return of(System::getenv); }
 
   public static Config of(Function<String, String> env) {
@@ -63,7 +66,7 @@ public record Config(
         i.applyAsInt("VAD_END_SILENCE_MS", 1000), i.applyAsInt("MIN_UTTERANCE_MS", 300),
         i.applyAsInt("VAD_PREROLL_MS", 320), i.applyAsInt("RETRY_MAX", 5), i.applyAsInt("RETRY_BACKOFF_MS", 2000),
         s.apply("ASR_LANGUAGE", "ja"), i.applyAsInt("ASR_PAD_MS", 0),
-        Boolean.parseBoolean(s.apply("INCLUDE_BOTS", "true")), i.applyAsInt("HEALTH_PORT", 8080),
+        strictBoolean("INCLUDE_BOTS", s.apply("INCLUDE_BOTS", "true")), i.applyAsInt("HEALTH_PORT", 8080),
         s.apply("MESSAGE_FORMAT", DEFAULT_MESSAGE_FORMAT), s.apply("UPDATE_CONTROL_SECRET", ""),
         padByEngine("ASR_PAD_MS_BY_ENGINE", s.apply("ASR_PAD_MS_BY_ENGINE", "")),
         names(s.apply("ASR_NORMALIZE_ENGINES", "")),

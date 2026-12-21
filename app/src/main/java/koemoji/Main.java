@@ -53,8 +53,21 @@ public final class Main {
         throw new IllegalStateException("E2E_ENGINE_CHANNELS must name exactly the engines in ASR_ENGINES: " + engines);
     });
     if (c.engines().isEmpty()) throw new IllegalStateException("ASR_ENGINES must name at least one engine");
+    var seen = new java.util.HashSet<String>();
+    for (String e : c.engines())
+      if (!seen.add(e)) throw new IllegalStateException("ASR_ENGINES must not name an engine twice: " + e);
     if (c.worker() && c.workerEngines().isEmpty()) throw new IllegalStateException("WORKER_ENGINES must name at least one worker (count >= 1)");
     if (c.maxUtteranceMs() <= 0) throw new IllegalStateException("MAX_UTTERANCE_MS must be positive: " + c.maxUtteranceMs());
+    if (c.maxUtteranceMs() > AsrEngine.MAX_INPUT_SECONDS * 1000)
+      throw new IllegalStateException("MAX_UTTERANCE_MS must be at most " + AsrEngine.MAX_INPUT_SECONDS * 1000 + ": " + c.maxUtteranceMs());
+    if (!Float.isFinite(c.vadThreshold()) || c.vadThreshold() < 0 || c.vadThreshold() > 1)
+      throw new IllegalStateException("VAD_THRESHOLD must be a finite number in [0, 1]: " + c.vadThreshold());
+    requirePositive("PARTIAL_INTERVAL_MS", c.partialMs());
+    requirePositive("ASR_THREADS", c.asrThreads());
+    requireNotNegative("RETRY_MAX", c.retryMax());
+    requireNotNegative("VAD_START_MS", c.vadStartMs());
+    requireNotNegative("MIN_UTTERANCE_MS", c.minUtteranceMs());
+    requireNotNegative("VAD_PREROLL_MS", c.prerollMs());
     if (c.vadEndSilenceMs() <= 0) throw new IllegalStateException("VAD_END_SILENCE_MS must be positive: " + c.vadEndSilenceMs());
     for (String e : java.util.stream.Stream.concat(c.engines().stream(), c.workerEngines().stream()).toList())
       if (!AsrEngine.known().contains(e)) throw new IllegalStateException("Unknown engine: " + e + " (known: " + AsrEngine.known() + ")");
@@ -87,6 +100,14 @@ public final class Main {
       }
       catch (IllegalArgumentException ex) { throw new IllegalStateException(ex.getMessage(), ex); }
     }
+  }
+
+  private static void requirePositive(String variable, int v) {
+    if (v <= 0) throw new IllegalStateException(variable + " must be positive: " + v);
+  }
+
+  private static void requireNotNegative(String variable, int v) {
+    if (v < 0) throw new IllegalStateException(variable + " must not be negative: " + v);
   }
 
   /** 続きだけを送るストリーミングのエンジンには、前処理も信頼度の判定も掛からないので、黙って無視されないよう弾く。 */

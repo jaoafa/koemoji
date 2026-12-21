@@ -91,7 +91,7 @@ public final class SherpaEngine implements AsrEngine {
     throw new IllegalStateException("No " + glob + " in " + dir);
   }
 
-  @Override public Capabilities capabilities() { return new Capabilities(name, false, 30, true); }
+  @Override public Capabilities capabilities() { return new Capabilities(name, false, MAX_INPUT_SECONDS, true); }
   @Override public Result recognizePartial(float[] s) { return run(s); }
   @Override public Result recognizeFinal(float[] s) { return run(s); }
 

@@ -22,4 +22,4 @@ LABEL org.opencontainers.image.version=$APPLICATION_VERSION \
 ENV MODELS_DIR=/data/models VAD_MODEL=/data/models/silero_vad.onnx AUDIO_DIR=/data/audio QUEUE_DB=/data/queue.db
 HEALTHCHECK --interval=30s --timeout=10s --start-period=180s --retries=3 \
   CMD ["java","-cp","/app/koemoji.jar","koemoji.HealthCheck"]
-ENTRYPOINT ["java","--enable-native-access=ALL-UNNAMED","-jar","/app/koemoji.jar"]
+ENTRYPOINT ["java","-XX:+ExitOnOutOfMemoryError","--enable-native-access=ALL-UNNAMED","-jar","/app/koemoji.jar"]

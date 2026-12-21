@@ -53,6 +53,39 @@ class MainTest {
     assertRejected(Map.of("ASR_ENGINES", n, "ASR_MIN_AVG_LOG_PROB_BY_ENGINE", n + ":-1"), "ASR_MIN_AVG_LOG_PROB_BY_ENGINE" + tail);
   }
 
+  @Test void validateRejectsVadThresholdOutsideZeroToOne() throws Exception {
+    for (String v : new String[] {"NaN", "-0.1", "1.1", "Infinity"})
+      assertRejected(Map.of("VAD_THRESHOLD", v), "VAD_THRESHOLD must be a finite number in [0, 1]: " + Float.parseFloat(v));
+    for (String v : new String[] {"0", "0.5", "1"})
+      assertDoesNotThrow(() -> Main.validate(config(Map.of("VAD_THRESHOLD", v))));
+  }
+
+  @Test void validateRejectsNonPositiveIntervalsAndThreadCounts() throws Exception {
+    for (String key : new String[] {"PARTIAL_INTERVAL_MS", "ASR_THREADS"}) {
+      assertRejected(Map.of(key, "0"), key + " must be positive: 0");
+      assertRejected(Map.of(key, "-3"), key + " must be positive: -3");
+      assertDoesNotThrow(() -> Main.validate(config(Map.of(key, "1"))));
+    }
+  }
+
+  @Test void validateRejectsNegativeValuesWhereZeroIsMeaningful() throws Exception {
+    for (String key : new String[] {"RETRY_MAX", "VAD_START_MS", "MIN_UTTERANCE_MS", "VAD_PREROLL_MS"}) {
+      assertRejected(Map.of(key, "-1"), key + " must not be negative: -1");
+      assertDoesNotThrow(() -> Main.validate(config(Map.of(key, "0"))));
+    }
+  }
+
+  @Test void validateRejectsAnUtteranceLongerThanTheEnginesAccept() throws Exception {
+    assertRejected(Map.of("MAX_UTTERANCE_MS", "30001"), "MAX_UTTERANCE_MS must be at most 30000: 30001");
+    assertRejected(Map.of("MAX_UTTERANCE_MS", "0"), "MAX_UTTERANCE_MS must be positive: 0");
+    assertDoesNotThrow(() -> Main.validate(config(Map.of("MAX_UTTERANCE_MS", "30000"))));
+  }
+
+  @Test void validateRejectsAnEngineNamedTwiceInAsrEnginesButNotRepeatedWorkers() throws Exception {
+    assertRejected(Map.of("ASR_ENGINES", "sensevoice,sensevoice"), "ASR_ENGINES must not name an engine twice: sensevoice");
+    assertDoesNotThrow(() -> Main.validate(config(Map.of("ASR_ENGINES", "sensevoice", "WORKER_ENGINES", "sensevoice:2"))));
+  }
+
   private static void assertRejected(Map<String, String> env, String message) {
     var e = assertThrows(IllegalStateException.class, () -> Main.validate(config(env)));
     assertEquals(message, e.getMessage());

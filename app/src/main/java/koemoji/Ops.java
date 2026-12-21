@@ -165,6 +165,9 @@ final class Ops {
       for (String e : all)
         sb.append("koemoji_jobs_slow_start_5m{engine=\"").append(e).append("\"} ").append(slow.getOrDefault(e, 0L)).append('\n');
     }
+    sb.append("# TYPE koemoji_dave_decrypt_failures_total counter\n");
+    for (String source : List.of(DaveDecryptFailures.DAVE_DECRYPTOR, DaveDecryptFailures.AUDIO_PACKET))
+      sb.append("koemoji_dave_decrypt_failures_total{source=\"").append(source).append("\"} ").append(DaveDecryptFailures.count(source)).append('\n');
     return sb.toString();
   }
 
