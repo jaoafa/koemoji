@@ -113,4 +113,14 @@ case "$exit_code" in 0 | 143) ;; *) fail "koemoji exited with code $exit_code" ;
 if compgen -G "$E2E_DATA_DIR/hs_err_pid*.log" >/dev/null; then fail "koemoji left an hs_err file"; fi
 logs=$("${compose[@]}" logs --no-color 2>&1)
 grep -q 'e2e: unregistered' <<<"$logs" || fail "koemoji did not log the unregistration on stop"
+# jdave / libdave の ABI や意味が壊れると、シナリオが通っても libdave が ERROR を出す(jdave 0.1.9 で確認。0.1.8 では 1 行も出ない)ので、
+# koemoji と発話側の両方のログに LibDave の ERROR があれば失敗にする
+dave_errors=$(
+  grep -E ' ERROR .*LibDave' <<<"$logs"
+  grep -E ' ERROR .*LibDave' e2e/out/speaker.log
+) || true
+if [ -n "$dave_errors" ]; then
+  echo "$dave_errors" | head -5
+  fail "libdave reported errors (koemoji or speaker log); see e2e/out"
+fi
 echo "E2E passed"
