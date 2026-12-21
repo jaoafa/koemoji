@@ -71,6 +71,11 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
         .connectTimeout(Duration.ofMillis(connectTimeoutMs)).buildAsync(uri, listener);
   }
 
+  /** worker を起動する前に、必須の環境変数がそろっているかを確かめる。値の形式の検査は、コンストラクターが行う。 */
+  public static void requireEnv(Function<String, String> env) {
+    for (String key : java.util.List.of("AZURE_MAI_ENDPOINT", "AZURE_MAI_API_KEY", "AZURE_MAI_DEPLOYMENT_NAME")) required(env, key);
+  }
+
   private static String required(Function<String, String> env, String key) {
     String v = env.apply(key);
     if (v == null || v.isBlank()) throw new IllegalStateException(key + " is required for engine " + NAME);

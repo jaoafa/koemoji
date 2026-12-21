@@ -29,7 +29,11 @@ READY_PHASE = "READY"
 
 
 class UpdateError(RuntimeError):
-    """安全に更新を続行できない場合に送出する。"""
+    """安全に更新を続行できない場合に送出する。status は、アプリの update control が返した HTTP ステータス。"""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 @dataclass(frozen=True)
@@ -395,7 +399,7 @@ class Updater:
                 raise UpdateError(f"Service {service.name} returned HTTP {response.status} for update control")
         except urllib.error.HTTPError as exc:
             exc.close()
-            raise UpdateError(f"Service {service.name} rejected update control (HTTP {exc.code})") from exc
+            raise UpdateError(f"Service {service.name} rejected update control (HTTP {exc.code})", status=exc.code) from exc
         except (OSError, urllib.error.URLError, ValueError):
             return None
 
@@ -413,7 +417,14 @@ class Updater:
                 return True
             for service, state in zip(services, states):
                 if state and state.get("phase") == "RUNNING":
-                    self._api(service, "/update/drain", "POST")
+                    try:
+                        self._api(service, "/update/drain", "POST")
+                    except UpdateError as exc:
+                        if exc.status != 409:
+                            raise
+                        LOG.error("Application refused the drain; automatic update canceled")
+                        self._cancel_drain(services)
+                        return False
             self.sleep(0.5)
         return False
 

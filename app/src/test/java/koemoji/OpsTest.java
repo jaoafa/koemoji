@@ -211,6 +211,42 @@ class OpsTest {
     } finally { ops.close(); }
   }
 
+  @Test void drainIsRefusedWithConflictWhileAnotherDrainIsInProgress() throws Exception {
+    var c = config(java.util.Map.of("MODE", "capture", "UPDATE_CONTROL_SECRET", "test-secret"));
+    var db = new Db(c);
+    db.enqueue("u1", 1, true, "/x", 10, "sensevoice");
+    var drain = new UpdateDrain(db, null, null);
+    var ops = new Ops(c, db, () -> true, drain);
+    try {
+      assertEquals(202, update(ops, "/update/drain", "POST", "test-secret").statusCode());
+      assertEquals(409, update(ops, "/update/drain", "POST", "test-secret").statusCode());
+    } finally { ops.close(); }
+  }
+
+  @Test void healthAnswersWhileAMetricsRequestIsStuck() throws Exception {
+    var c = config(java.util.Map.of("MODE", "capture"));
+    var db = new Db(c);
+    var inMetrics = new java.util.concurrent.CountDownLatch(1);
+    var release = new java.util.concurrent.CountDownLatch(1);
+    var ops = new Ops(c, db, () -> true, new UpdateDrain(db, null, null), () -> {
+      inMetrics.countDown();
+      try { release.await(); } catch (InterruptedException e) { throw new IllegalStateException(e); }
+      return System.currentTimeMillis();
+    });
+    try {
+      var client = HttpClient.newHttpClient();
+      client.sendAsync(HttpRequest.newBuilder(URI.create("http://localhost:" + ops.port() + "/metrics")).build(),
+          HttpResponse.BodyHandlers.ofString());
+      assertTrue(inMetrics.await(5, java.util.concurrent.TimeUnit.SECONDS));
+      var health = client.send(HttpRequest.newBuilder(URI.create("http://localhost:" + ops.port() + "/health"))
+          .timeout(Duration.ofSeconds(1)).build(), HttpResponse.BodyHandlers.ofString());
+      assertEquals(200, health.statusCode());
+    } finally {
+      release.countDown();
+      ops.close();
+    }
+  }
+
   private static boolean waitFor(java.util.function.BooleanSupplier condition) throws InterruptedException {
     long deadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();
     while (System.nanoTime() < deadline) {

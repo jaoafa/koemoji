@@ -10,6 +10,11 @@ import koemoji.queue.Db;
 import koemoji.replay.Replay;
 
 public final class Main {
+  private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(Main.class);
+
+  /** 起動に成功したサービス。capture または worker を動かさないプロセスでは、対応するものが null。 */
+  record Started(Bot bot, Worker worker) {}
+
   public static void main(String[] args) throws Exception {
     String error = subcommandError(args);
     if (error != null) {
@@ -20,21 +25,42 @@ public final class Main {
       Replay.main(java.util.Arrays.copyOfRange(args, 1, args.length));
       return;
     }
+    try {
+      run();
+    } catch (Throwable t) {
+      // JDA とスケジューラのスレッドは非デーモンなので、例外で main が死んでも JVM は終わらない。終了して Docker に再起動させる
+      log.error("startup failed; exiting", t);
+      System.exit(1);
+    }
+    Thread.currentThread().join();
+  }
+
+  private static void run() throws Exception {
     Config c = Config.fromEnv();
     validate(c);
     Db db = new Db(c);
-    Bot bot = null;
     if (c.capture()) {
       Models.ensureCapture(c);
       if (c.token() == null || c.token().isBlank()) throw new IllegalStateException("DISCORD_TOKEN is required");
-      bot = new Bot(c, db);
-      bot.start();
     }
-    Models.ensureWorkers(c);
-    Worker worker = c.worker() ? Worker.start(c, db) : null;
-    Bot b = bot;
-    if (c.healthPort() > 0) new Ops(c, db, () -> b != null && b.connected(), new UpdateDrain(db, bot, worker));
-    Thread.currentThread().join();
+    Started started = start(c, () -> {
+      Models.ensureWorkers(c);
+      return Worker.start(c, db);
+    }, () -> {
+      Bot bot = new Bot(c, db);
+      bot.start();
+      return bot;
+    });
+    Bot bot = started.bot();
+    if (bot != null) Runtime.getRuntime().addShutdownHook(new Thread(bot::stop, "shutdown"));
+    if (c.healthPort() > 0) new Ops(c, db, () -> bot != null && bot.connected(), new UpdateDrain(db, bot, started.worker()));
+  }
+
+  /** worker を Bot より先に起動する。worker の初期化に失敗したときに、処理するものがないまま Bot だけが VC に残らないようにするため。 */
+  static Started start(Config c, java.util.concurrent.Callable<Worker> startWorker, java.util.concurrent.Callable<Bot> startBot) throws Exception {
+    Worker worker = c.worker() ? startWorker.call() : null;
+    Bot bot = c.capture() ? startBot.call() : null;
+    return new Started(bot, worker);
   }
 
   static String subcommandError(String[] args) {
@@ -43,6 +69,10 @@ public final class Main {
 
   /** 黙って何もしない、またはジョブが取り残される設定を、起動時に弾く。不正な MODE、空または未知のエンジン、ローカルの worker が担当しないエンジンが対象。 */
   static void validate(Config c) {
+    validate(c, System::getenv);
+  }
+
+  static void validate(Config c, java.util.function.Function<String, String> env) {
     if (!java.util.Set.of("all", "capture", "worker").contains(c.mode()))
       throw new IllegalStateException("MODE must be all, capture or worker: " + c.mode());
     if (c.e2e().isPresent() && !c.capture()) throw new IllegalStateException("E2E_MODE requires MODE=all or MODE=capture");
@@ -76,6 +106,7 @@ public final class Main {
     if (c.capture() && c.worker())
       for (String e : c.engines())
         if (!c.workerEngines().contains(e)) throw new IllegalStateException("No worker for engine " + e + " (add it to WORKER_ENGINES)");
+    if (c.worker() && c.workerEngines().contains(AzureMaiStreamingEngine.NAME)) AzureMaiStreamingEngine.requireEnv(env);
     if (c.padMs() < 0) throw new IllegalStateException("ASR_PAD_MS must not be negative: " + c.padMs());
     for (var e : c.padMsByEngine().entrySet())
       if (e.getValue() < 0) throw new IllegalStateException("ASR_PAD_MS_BY_ENGINE must not be negative: " + e.getKey() + ":" + e.getValue());

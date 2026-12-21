@@ -71,6 +71,10 @@ class UpdateDrainTest {
     return new UpdateDrain(db, null, worker, maxDrainMs, readyLeaseMs);
   }
 
+  @Test void theDefaultReadyLeaseOutlastsTheUpdatersWorkerDrainWait() {
+    assertTrue(UpdateDrain.READY_LEASE_MS > 65_000);
+  }
+
   @Test void emptyQueueBecomesReadyOnceDrainStarts() throws Exception {
     var drain = drain(null, LONG_MS, LONG_MS);
     assertTrue(drain.begin());

@@ -19,6 +19,9 @@ class MainTest {
     return Config.of(env::get);
   }
 
+  private static final Map<String, String> AZURE_ENV = Map.of("AZURE_MAI_ENDPOINT", "https://example.services.ai.azure.com",
+      "AZURE_MAI_API_KEY", "key", "AZURE_MAI_DEPLOYMENT_NAME", "deployment");
+
   @Test void onlyTheReplaySubcommandIsKnown() {
     assertNull(Main.subcommandError(new String[] {}));
     assertNull(Main.subcommandError(new String[] {"replay", "--engines", "sensevoice"}));
@@ -40,7 +43,7 @@ class MainTest {
   }
 
   @Test void validateAcceptsTheAzureEngineOnOneThreadOnly() throws Exception {
-    assertDoesNotThrow(() -> Main.validate(config(Map.of("ASR_ENGINES", AzureMaiStreamingEngine.NAME))));
+    assertDoesNotThrow(() -> Main.validate(config(Map.of("ASR_ENGINES", AzureMaiStreamingEngine.NAME)), AZURE_ENV::get));
     assertRejected(Map.of("ASR_ENGINES", AzureMaiStreamingEngine.NAME, "WORKER_ENGINES", AzureMaiStreamingEngine.NAME + ":2"),
         "WORKER_ENGINES must run " + AzureMaiStreamingEngine.NAME + " on a single thread (its WebSocket session follows one thread)");
   }
@@ -87,8 +90,48 @@ class MainTest {
   }
 
   private static void assertRejected(Map<String, String> env, String message) {
-    var e = assertThrows(IllegalStateException.class, () -> Main.validate(config(env)));
+    var e = assertThrows(IllegalStateException.class, () -> Main.validate(config(env), AZURE_ENV::get));
     assertEquals(message, e.getMessage());
+  }
+
+  @Test void validateRequiresTheAzureSettingsOnlyWhereTheAzureWorkerRuns() throws Exception {
+    var azure = Map.of("ASR_ENGINES", AzureMaiStreamingEngine.NAME);
+    for (String key : AZURE_ENV.keySet()) {
+      var without = new HashMap<>(AZURE_ENV);
+      without.remove(key);
+      var e = assertThrows(IllegalStateException.class, () -> Main.validate(config(azure), without::get));
+      assertEquals(key + " is required for engine " + AzureMaiStreamingEngine.NAME, e.getMessage());
+    }
+    assertDoesNotThrow(() -> Main.validate(config(Map.of("MODE", "capture", "ASR_ENGINES", AzureMaiStreamingEngine.NAME)), k -> null));
+  }
+
+  @Test void aWorkerThatFailsToStartKeepsTheBotFromStarting() throws Exception {
+    var failure = new IllegalStateException("model missing");
+    var botStarted = new java.util.concurrent.atomic.AtomicBoolean();
+    var thrown = assertThrows(IllegalStateException.class, () -> Main.start(config(Map.of("MODE", "all")),
+        () -> { throw failure; }, () -> { botStarted.set(true); return null; }));
+    assertSame(failure, thrown);
+    assertFalse(botStarted.get());
+  }
+
+  @Test void errorsFromTheWorkerStartPropagateUnwrapped() throws Exception {
+    var failure = new UnsatisfiedLinkError("native lib");
+    var thrown = assertThrows(UnsatisfiedLinkError.class, () -> Main.start(config(Map.of("MODE", "all")),
+        () -> { throw failure; }, () -> null));
+    assertSame(failure, thrown);
+  }
+
+  @Test void theWorkerStartsBeforeTheBot() throws Exception {
+    var order = new java.util.ArrayList<String>();
+    Main.start(config(Map.of("MODE", "all")), () -> { order.add("worker"); return null; }, () -> { order.add("bot"); return null; });
+    assertEquals(java.util.List.of("worker", "bot"), order);
+  }
+
+  @Test void onlyTheServicesTheModeRunsAreStarted() throws Exception {
+    var order = new java.util.ArrayList<String>();
+    Main.start(config(Map.of("MODE", "worker")), () -> { order.add("worker"); return null; }, () -> { order.add("bot"); return null; });
+    Main.start(config(Map.of("MODE", "capture")), () -> { order.add("worker"); return null; }, () -> { order.add("bot"); return null; });
+    assertEquals(java.util.List.of("worker", "bot"), order);
   }
 
   @Test void validateRejectsAnUnknownEngineInTheDecodingMethodList() throws Exception {

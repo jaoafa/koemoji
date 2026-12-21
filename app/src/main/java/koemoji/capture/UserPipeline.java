@@ -69,7 +69,6 @@ public final class UserPipeline implements Closeable {
   private final Map<String, Partial> partials = new HashMap<>();
   private long driftMs, lastPacketMs;
   private boolean closed;
-  private boolean finalizationSucceeded = true;
 
   public UserPipeline(Config c, Db db, String name, Consumer<String> onUtterance) {
     this(c, db, name, onUtterance, silero(c));
@@ -202,35 +201,38 @@ public final class UserPipeline implements Closeable {
    * ディスク障害時は、パケットのたびに失敗しないよう、書き込みをやめて次の発話を待つ。
    * partial をすでにキューへ登録していれば、書き出し済みの先頭部分に対する final で発話を閉じ、通常の経路で行とファイルを回収する。
    * 登録していなければ、ファイルを参照するものがないので削除する。
+   * @return final を登録できた(または登録するものがなかった)なら true
    */
-  private void abort(IOException e) {
+  private boolean abort(IOException e) {
     log.warn("utterance file failed; closing utterance {}", utt, e);
     try { out.close(); } catch (IOException ignored) {}
     try {
       if (rev > 0) { bytes = flushedBytes(); enqueueAll(true); }
       else path.toFile().delete();
+      return true;
     } catch (RuntimeException ex) {
       log.warn("could not enqueue a final for utterance {}", utt, ex);
-      finalizationSucceeded = false;
+      return false;
     } finally {
       utt = null; speechRun = 0;
       vad.reset();
     }
   }
 
+  /** @return この発話の final を登録できた(または登録するものがなかった)なら true */
   private boolean finish() {
-    try { out.close(); } catch (IOException e) { abort(e); finalizationSucceeded = false; return false; }
+    try { out.close(); } catch (IOException e) { return abort(e); }
     try {
       if (bytes < c.minUtteranceMs() * 32L && rev == 0) path.toFile().delete();  // partial 登録済みなら、final で閉じないと表示側が待ち続ける
       else enqueueAll(true);
+      return true;
     } catch (RuntimeException e) {
       log.warn("enqueue failed; dropping utterance {}", utt, e);
-      finalizationSucceeded = false;
+      return false;
     } finally {
       utt = null; speechRun = 0;
       vad.reset();
     }
-    return finalizationSucceeded;
   }
 
   /** 設定されたエンジンごとに 1 つずつジョブを登録する(エンジン間の比較用)。リビジョンはエンジン間で共通。 */
@@ -277,12 +279,12 @@ public final class UserPipeline implements Closeable {
     closeForDrain();
   }
 
+  /** @return 開いていた発話の final を登録できたなら true。すでに閉じていた、または発話が開いていなかったときも true */
   synchronized boolean closeForDrain() {
-    if (closed) return finalizationSucceeded;
+    if (closed) return true;
     closed = true;
-    try { if (utt != null) finish(); }
+    try { return utt == null || finish(); }
     finally { vad.release(); }
-    return finalizationSucceeded;
   }
 
   interface VadDetector {

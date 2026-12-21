@@ -9,6 +9,8 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.*;
 import java.util.Map;
+import java.util.Optional;
+import java.util.function.Supplier;
 import java.util.function.BiFunction;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -28,7 +30,7 @@ public final class Worker {
   private final AtomicBoolean acceptingClaims = new AtomicBoolean(true);
   private final AtomicInteger activeJobs = new AtomicInteger();
 
-  private Worker() {}
+  Worker() {}
 
   public static int alive() { return alive.get(); }
   public static Map<String, long[]> stats() { return stats; }
@@ -56,6 +58,20 @@ public final class Worker {
   public void resumeClaims() { acceptingClaims.set(true); }
   public boolean isIdle() { return activeJobs.get() == 0; }
 
+  /** claim の前に activeJobs を加算するので、drain は claim から加算までの隙間で処理中のジョブを見落とさない。ジョブを得たときは、加算を持ち越して呼び出し側が戻す。 */
+  Optional<Db.Job> tryClaim(Supplier<Optional<Db.Job>> claim) {
+    activeJobs.incrementAndGet();
+    boolean claimed = false;
+    try {
+      if (!acceptingClaims.get()) return Optional.empty();
+      Optional<Db.Job> job = claim.get();
+      claimed = job.isPresent();
+      return job;
+    } finally {
+      if (!claimed) activeJobs.decrementAndGet();
+    }
+  }
+
   private void loop(Config c, Db db, String id, String engineName, AsrEngine engine) {
     boolean up = false;
     long backoff = 1000;
@@ -66,13 +82,12 @@ public final class Worker {
       up = true;
       while (!Thread.currentThread().isInterrupted()) {
         try {
-          if (!acceptingClaims.get()) { Thread.sleep(100); continue; }
-          var job = db.claim(id, engineName);
+          var job = tryClaim(() -> db.claim(id, engineName));
           if (job.isEmpty()) { Thread.sleep(100); continue; }
-          activeJobs.incrementAndGet();
-          warnIfSlowStart(c, engineName, job.get());
-          try { run(c, db, id, engine, engineName, job.get()); }
-          finally { activeJobs.decrementAndGet(); }
+          try {
+            warnIfSlowStart(c, engineName, job.get());
+            run(c, db, id, engine, engineName, job.get());
+          } finally { activeJobs.decrementAndGet(); }
           backoff = 1000;
         } catch (InterruptedException e) {
           throw e;

@@ -14,6 +14,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeSet;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -26,7 +27,10 @@ final class Ops {
   private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(Ops.class);
   private static final long FAILED_WINDOW_MS = 300_000;
   private static final long STALL_CHECK_SEC = 60;
+  /** 重い /metrics の間も、/health と /update/status が待たされないだけの幅。 */
+  private static final int HTTP_THREADS = 4;
   private final HttpServer server;
+  private final ExecutorService handlers;
   private final ScheduledExecutorService stallWatcher;
 
   Ops(Config c, Db db, BooleanSupplier discordConnected, UpdateDrain drain) throws IOException {
@@ -35,6 +39,8 @@ final class Ops {
 
   Ops(Config c, Db db, BooleanSupplier discordConnected, UpdateDrain drain, LongSupplier nowMs) throws IOException {
     server = HttpServer.create(new InetSocketAddress(c.healthPort()), 0);
+    handlers = Executors.newFixedThreadPool(HTTP_THREADS, r -> Thread.ofPlatform().daemon().name("ops-http").unstarted(r));
+    server.setExecutor(handlers);
     server.createContext("/health", ex -> {
       String problem = null;
       if (c.capture() && !discordConnected.getAsBoolean()) problem = "discord not connected";
@@ -65,8 +71,8 @@ final class Ops {
     server.createContext("/update/drain", ex -> {
       if (!authorized(ex, c.updateSecret())) { reply(ex, 401, "unauthorized\n"); return; }
       if (!"POST".equals(ex.getRequestMethod())) { reply(ex, 405, "method not allowed\n"); return; }
-      drain.begin();
-      reply(ex, 202, "accepted\n");
+      if (drain.begin()) reply(ex, 202, "accepted\n");
+      else reply(ex, 409, "conflict\n");
     });
     server.createContext("/update/cancel", ex -> {
       if (!authorized(ex, c.updateSecret())) { reply(ex, 401, "unauthorized\n"); return; }
@@ -125,6 +131,7 @@ final class Ops {
 
   void close() {
     server.stop(0);
+    handlers.shutdownNow();
     if (stallWatcher != null) stallWatcher.shutdownNow();
   }
 

@@ -119,6 +119,46 @@ class UpdaterTests(unittest.TestCase):
         with self.assertRaisesRegex(UpdateError, "HTTP 401"):
             updater._api(Service("koemoji", "all", DEFAULT_IMAGE, 8080), "/update/status")
 
+    def test_drain_refused_with_conflict_cancels_instead_of_aborting(self):
+        class RefusedDrainUpdater(Updater):
+            def __init__(self):
+                super().__init__(None, None, "secret", sleep=lambda _: None)
+                self.paths = []
+
+            def _api(self, service, path, method="GET"):
+                self.paths.append(path)
+                if path == "/update/status":
+                    return {"phase": "RUNNING"}
+                if path == "/update/drain":
+                    raise UpdateError("rejected (HTTP 409)", status=409)
+                return None
+
+        updater = RefusedDrainUpdater()
+        self.assertFalse(updater._drain([Service("koemoji", "all", DEFAULT_IMAGE, 8080)]))
+        self.assertEqual(["/update/status", "/update/drain", "/update/cancel"], updater.paths)
+
+    def test_drain_rejected_with_another_status_is_fatal(self):
+        class RejectedDrainUpdater(Updater):
+            def __init__(self):
+                super().__init__(None, None, "secret", sleep=lambda _: None)
+
+            def _api(self, service, path, method="GET"):
+                if path == "/update/status":
+                    return {"phase": "RUNNING"}
+                raise UpdateError("rejected (HTTP 401)", status=401)
+
+        with self.assertRaisesRegex(UpdateError, "HTTP 401"):
+            RejectedDrainUpdater()._drain([Service("koemoji", "all", DEFAULT_IMAGE, 8080)])
+
+    def test_api_error_carries_the_http_status(self):
+        def reject(*_args, **_kwargs):
+            raise urllib.error.HTTPError("http://koemoji/update/drain", 409, "conflict", {}, None)
+
+        updater = Updater(None, Journal(Path(tempfile.gettempdir()) / "unused-503.json"), "secret", opener=reject)
+        with self.assertRaises(UpdateError) as caught:
+            updater._api(Service("koemoji", "all", DEFAULT_IMAGE, 8080), "/update/drain", "POST")
+        self.assertEqual(409, caught.exception.status)
+
     def test_drain_failure_prevents_update(self):
         class FailedDrainUpdater(Updater):
             def __init__(self):
