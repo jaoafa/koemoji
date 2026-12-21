@@ -1,31 +1,55 @@
 #!/bin/sh
 # Silero VAD と主な ASR モデルを ./data/models へ取得する (何度実行しても結果は同じ)。
 # 引数にエンジン名(sensevoice、reazon-ja、parakeet-ja など)を渡すと、そのエンジンのモデルだけを取得する。引数なしでは、下の既定の 5 つを取得する。
+# エンジン名・展開先・アーカイブ名・SHA-256 の対応は app/src/main/resources/models.tsv にあり、アプリと共有する。
+# 環境変数 MODELS_TABLE と MODELS_BASE_URL は、テストが対応表と取得元を差し替えるためのもの。
 set -e
-B=https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models
+root=$(cd "$(dirname "$0")/.." && pwd)
+table=${MODELS_TABLE:-$root/app/src/main/resources/models.tsv}
+base=${MODELS_BASE_URL:-https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models}
+tab=$(printf '\t')
 mkdir -p data/models && cd data/models
-[ -f silero_vad.onnx ] || curl -fsSL -o silero_vad.onnx $B/silero_vad.onnx
+# 確定先と同じファイルシステムに作る。検証後の mv が、コピー途中の欠けたファイルを残さない
+work=$(mktemp -d ./.download.XXXXXX)
+trap 'rm -rf "$work"' EXIT
+
+# 取得して SHA-256 を検証する。検証に成功するまで、確定先は作らない。
+download() {
+    curl -fsSL --connect-timeout 30 --speed-limit 1024 --speed-time 60 -o "$work/file" "$base/$1"
+    if ! echo "$2  $work/file" | sha256sum -c - >/dev/null 2>&1; then
+        echo "sha256 mismatch for $1: expected $2, actual $(sha256sum "$work/file" | cut -d' ' -f1)" >&2
+        exit 1
+    fi
+}
+
+# 対応表から名前の行を探し、見つかれば dir、archive、sha256 に値を入れて返す。
+lookup() {
+    while IFS=$tab read -r name dir archive sha256; do
+        if [ "$name" = "$1" ]; then return 0; fi
+    done < "$table"
+    return 1
+}
+
+if [ ! -f silero_vad.onnx ]; then
+    lookup vad
+    download "$archive" "$sha256"
+    mv "$work/file" silero_vad.onnx
+fi
+
 # 作業用ディレクトリへ展開して最後に名前を変えるので、ダウンロードが中断しても完成したモデルと誤認しない
 fetch() {
-  [ -d "$2" ] && return 0
-  rm -rf "$2.part" && mkdir "$2.part"
-  curl -fsSL "$B/$1.tar.bz2" | tar xj -C "$2.part"
-  mv "$2.part/$1" "$2" && rmdir "$2.part"
+    [ -d "$dir" ] && return 0
+    download "$archive.tar.bz2" "$sha256"
+    rm -rf "$dir.part" && mkdir "$dir.part"
+    tar xj --strip-components=1 -C "$dir.part" -f "$work/file"
+    mv "$dir.part" "$dir"
 }
-# エンジン名ごとに「アーカイブ名 展開先のディレクトリ名」を返す。展開先は SherpaEngine.DIRS と同じにする
-archive_of() {
-  case "$1" in
-    sensevoice) echo "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17 sensevoice" ;;
-    reazon-ja-en) echo "sherpa-onnx-zipformer-ja-en-reazonspeech-2025-01-17 sherpa-onnx-zipformer-ja-en-reazonspeech-2025-01-17" ;;
-    reazon-ja) echo "sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01 sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01" ;;
-    qwen3-asr) echo "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25 sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25" ;;
-    whisper-small) echo "sherpa-onnx-whisper-small sherpa-onnx-whisper-small" ;;
-    parakeet-ja) echo "sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8 sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8" ;;
-    *) echo "unknown engine: $1" >&2; exit 2 ;;
-  esac
-}
+
 if [ $# -eq 0 ]; then set -- sensevoice reazon-ja-en reazon-ja qwen3-asr whisper-small; fi
 for engine in "$@"; do
-  # shellcheck disable=SC2046
-  fetch $(archive_of "$engine")
+    if [ "$engine" = vad ] || ! lookup "$engine"; then
+        echo "unknown engine: $engine" >&2
+        exit 2
+    fi
+    fetch
 done

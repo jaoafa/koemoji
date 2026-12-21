@@ -7,22 +7,17 @@ import java.io.IOException;
 import java.nio.file.*;
 import java.util.List;
 import java.util.Map;
+import java.util.stream.Collectors;
 
 /**
  * エンジン名で選ぶ、sherpa-onnx の任意のオフラインモデル。
  * オフラインモデルにはストリーミング認識がないので、partial はそこまでの音声のスナップショットを認識した結果になる。
  */
 public final class SherpaEngine implements AsrEngine {
-  /** エンジン名から、MODELS_DIR 以下のモデルディレクトリへの対応。 */
-  public static final Map<String, String> DIRS = Map.of(
-      "sensevoice", "sensevoice",
-      "reazon-ja-en", "sherpa-onnx-zipformer-ja-en-reazonspeech-2025-01-17",
-      "reazon-ja", "sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01",
-      "qwen3-asr", "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25",
-      "whisper-small", "sherpa-onnx-whisper-small",
-      "whisper-turbo", "sherpa-onnx-whisper-turbo",
-      "parakeet-ja", "sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8",
-      "dolphin-small", "sherpa-onnx-dolphin-small-ctc-multi-lang-int8-2025-04-02");
+  /** エンジン名から、MODELS_DIR 以下のモデルディレクトリへの対応。対応表は models.tsv にある。 */
+  public static final Map<String, String> DIRS = ModelTable.ALL.entrySet().stream()
+      .filter(e -> !e.getKey().equals(ModelTable.VAD))
+      .collect(Collectors.toUnmodifiableMap(Map.Entry::getKey, e -> e.getValue().dir()));
 
   private static final List<String> TRANSDUCER_ENGINES = List.of("reazon-ja", "reazon-ja-en");
 

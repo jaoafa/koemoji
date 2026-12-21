@@ -22,7 +22,7 @@ printf 'DISCORD_TOKEN=%s\nUPDATE_CONTROL_SECRET=%s\n' '取得した Bot token' "
 docker compose up -d --build
 ```
 
-モデルは初回起動時に `./data/models` へ自動ダウンロードされ、キャッシュされます。事前に取得したい場合は `scripts/download-models.sh` を使います。取得するのは Silero VAD と、`sensevoice`、`reazon-ja-en`、`reazon-ja`、`qwen3-asr`、`whisper-small` のモデルだけです。ほかのエンジンのモデルは、そのエンジンを設定して起動したときにダウンロードされます。
+モデルは初回起動時に `./data/models` へ自動ダウンロードされ、キャッシュされます。事前に取得したい場合は `scripts/download-models.sh` を使います。取得するのは Silero VAD と、`sensevoice`、`reazon-ja-en`、`reazon-ja`、`qwen3-asr`、`whisper-small` のモデルだけです。ほかのエンジンのモデルは、そのエンジンを設定して起動したときにダウンロードされます。起動時の取得も `scripts/download-models.sh` も、`app/src/main/resources/models.tsv` に固定した SHA-256 と一致したものだけをキャッシュに置きます。応答が止まったとき(接続は 30 秒、読み取りは 60 秒)や、途中で切れたとき、ハッシュが一致しないときは、エラーで終了します。`models.tsv` はエンジン名、展開先、アーカイブ名、ハッシュの対応表で、`scripts/download-models.sh` はこの表にある全エンジンを取得できます。
 
 Discord 上で、文字起こしを投稿したいテキストチャンネルで `/register` を一度実行します(`channel` で投稿先を指定することもできます)。`engine` を選ぶと、その ASR エンジンだけ別のチャンネルへ投稿できます。engine を省略した `/register` は従来どおり default の投稿先を設定し、個別設定のない engine は default を使います。
 
@@ -70,7 +70,7 @@ Discord 上で、文字起こしを投稿したいテキストチャンネルで
 
 同梱の `compose.yaml` は、`ASR_THREADS` を `2`、`ASR_LANGUAGE` を `ja`、`ASR_PAD_MS` を `300` に設定しています。この表の既定値は、環境変数を指定しなかったときのアプリの値です。
 
-エンジン: `sensevoice`、`reazon-ja`、`reazon-ja-en`、`qwen3-asr`、`whisper-small`、`whisper-turbo`、`parakeet-ja`、`dolphin-small`(`SherpaEngine.DIRS` 参照)、`azure-mai-transcribe-2`(次節)。
+エンジン: `sensevoice`、`reazon-ja`、`reazon-ja-en`、`qwen3-asr`、`whisper-small`、`whisper-turbo`、`parakeet-ja`、`dolphin-small`(`app/src/main/resources/models.tsv` 参照)、`azure-mai-transcribe-2`(次節)。
 
 ### Azure MAI-Transcribe-2-Streaming
 
@@ -261,7 +261,7 @@ Environment `e2e` のシークレットと変数が揃っていないと、`e2e-
 
 ### 実行するタイミング
 
-`ci.yml` の `e2e` ジョブが、ドラフトでない PR(同一リポジトリのもの)、`master` への push、週 1 回の定期実行で動きます。マージキューでは動きません。テスト用ギルドは 1 つなので、同時に 2 つは動かず、待機中の実行は新しい実行に置き換わって取り消されることがあります。失敗したときは、koemoji のログ、発話側のログ、取得した投稿(`transcripts.json`)が成果物に保存されます。自動のリトライはしません。モデル(全エンジン分と VAD、合計で約 1.4GB)は、`e2e-models` ジョブが `actions/cache` へ保存し、`e2e` ジョブは読むだけにします。fork のコードをチェックアウトするジョブでキャッシュへ書くと、キャッシュ汚染になるためです。キャッシュは `e2e/koemoji.env`、`scripts/download-models.sh`、モデルの取得に関わるコードの変更で更新されます。キャッシュがなければ、koemoji が起動時にダウンロードします。
+`ci.yml` の `e2e` ジョブが、ドラフトでない PR(同一リポジトリのもの)、`master` への push、週 1 回の定期実行で動きます。マージキューでは動きません。テスト用ギルドは 1 つなので、同時に 2 つは動かず、待機中の実行は新しい実行に置き換わって取り消されることがあります。失敗したときは、koemoji のログ、発話側のログ、取得した投稿(`transcripts.json`)が成果物に保存されます。自動のリトライはしません。モデル(全エンジン分と VAD、合計で約 1.4GB)は、`e2e-models` ジョブが `actions/cache` へ保存し、`e2e` ジョブは読むだけにします。fork のコードをチェックアウトするジョブでキャッシュへ書くと、キャッシュ汚染になるためです。キャッシュは `e2e/koemoji.env`、`scripts/download-models.sh`、`models.tsv`、モデルの取得に関わるコードの変更で更新されます。キャッシュがなければ、koemoji が起動時にダウンロードします。
 
 ### ローカルでの実行
 
@@ -280,6 +280,7 @@ e2e/run.sh
 - 登録処理が内部の DB スキーマに依存するため、スキーマを変えたときは E2E の準備手順も直してください。
 - トークンのローテーションは、漏洩したときと担当が変わったときに行います。
 - Discord のボイスの仕様が変わったら、発話側 Bot も追従が要ります。
+- モデルを足す、またはアーカイブが差し替わったときは、アーカイブをダウンロードして `sha256sum` で計測し、`models.tsv` を更新します。sherpa-onnx の版(`pom.xml` の `sherpa.version`)を上げるときは、その版のソース tarball とネイティブ jar を同じ方法で計測し、`scripts/install-sherpa.sh` のハッシュを更新します。
 
 ## 開発
 

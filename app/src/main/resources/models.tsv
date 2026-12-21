@@ -1,0 +1,12 @@
+# name	dir	archive	sha256
+# dir は MODELS_DIR 以下の展開先、archive は asr-models リリースの <archive>.tar.bz2 の名前、sha256 はその .tar.bz2 のハッシュ。
+# vad だけは単一ファイルで、dir と archive がファイル名。アプリ (ModelTable) と scripts/download-models.sh が同じ表を読む。
+sensevoice	sensevoice	sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17	7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e
+reazon-ja-en	sherpa-onnx-zipformer-ja-en-reazonspeech-2025-01-17	sherpa-onnx-zipformer-ja-en-reazonspeech-2025-01-17	dc03758608c0280e2cbcaac4597467ffcf846ae0b06436f1706738a11da86f5d
+reazon-ja	sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01	sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01	e0981d0d5d7b446d41010831b59091ebf57d2aa7b79980f67ca37af460b5842d
+qwen3-asr	sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25	sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25	393f8a14e2f5fb96746aaab342997a40641001fbd5bf9592a080a8329178ee96
+whisper-small	sherpa-onnx-whisper-small	sherpa-onnx-whisper-small	486a46afbb7ba798507190ffe02fea2dd726049af212e774537efac6afb210a6
+whisper-turbo	sherpa-onnx-whisper-turbo	sherpa-onnx-whisper-turbo	b11acbbcd660b44a8e0df33724feb5aaa709cf65668f2823d59f656312544f22
+parakeet-ja	sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8	sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8	4b0a800ef29f4f4c8667339bf6f60d5bfdc2852ddc9dc5741aea65b6f8d1306b
+dolphin-small	sherpa-onnx-dolphin-small-ctc-multi-lang-int8-2025-04-02	sherpa-onnx-dolphin-small-ctc-multi-lang-int8-2025-04-02	7346b00ffe42396fff5c96d11892f0d4d72ac11418d47c5a8ada2b0f6ac8d27b
+vad	silero_vad.onnx	silero_vad.onnx	9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6
