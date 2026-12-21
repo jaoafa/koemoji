@@ -2,16 +2,41 @@
 # 実 Discord の E2E テストを実行する。
 #   e2e/run.sh          koemoji を起動し、発話側のシナリオを走らせ、停止後の状態まで確認する
 #   e2e/run.sh cleanup  前回の実行の残りを掃除する(CI では always() で呼ぶ)
-# 必要な環境変数: E2E_KOEMOJI_TOKEN、E2E_SPEAKER_TOKEN、E2E_GUILD_ID、E2E_VOICE_CHANNEL_ID、E2E_VOICE_CHANNEL_2_ID、E2E_TEXT_CHANNEL_ID、E2E_KOEMOJI_USER_ID
+# 必要な環境変数: E2E_KOEMOJI_TOKEN、E2E_SPEAKER_TOKEN、E2E_GUILD_ID、E2E_VOICE_CHANNEL_ID、E2E_VOICE_CHANNEL_2_ID(任意。なければチャンネル移動の手順を飛ばす)、E2E_TEXT_CHANNEL_ID、E2E_KOEMOJI_USER_ID
+# ローカルでは、リポジトリ直下の .env の DISCORD_E2E_*(APP_TOKEN、SPEAKER_TOKEN、GUILD_ID、VOICE_CHANNEL_ID、VOICE_CHANNEL_2_ID、TEXT_CHANNEL_ID、KOEMOJI_USER_ID)も読む
 # 前提: e2e/target/koemoji-e2e.jar(mvn -Pe2e -pl e2e -am package)と、Docker イメージ koemoji:e2e(KOEMOJI_IMAGE で変更できる)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-# 実装を PoC より先にマージするので、Environment のシークレットが用意されるまでは失敗させずに飛ばす。
-if [ -z "${E2E_KOEMOJI_TOKEN:-}" ] || [ -z "${E2E_SPEAKER_TOKEN:-}" ]; then
-  echo "::warning::E2E secrets are not configured; skipping the real Discord E2E test"
-  exit 0
+# ローカル実行では、リポジトリ直下の .env にある DISCORD_E2E_* を E2E_* へ対応付ける(値は表示しない)。
+# すでに設定された環境変数は上書きしないので、.env のない CI は従来どおり環境変数だけで動く。.env はコミットしない。
+# worktree では .env が本体の clone 直下にあるので、git の共通ディレクトリの親も探す。E2E_ENV_FILE で明示もできる。
+env_file="${E2E_ENV_FILE:-}"
+if [ -z "$env_file" ]; then
+  for dir in "$PWD" "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)/.."; do
+    if [ -f "$dir/.env" ]; then env_file="$dir/.env"; break; fi
+  done
 fi
+if [ -n "$env_file" ] && [ -f "$env_file" ]; then
+  dotenv() {  # 引数: E2E_* の名前、.env の名前
+    [ -z "${!1:-}" ] || return 0
+    local value
+    value=$(sed -n "s/^$2=//p" "$env_file" | head -1 | sed -e 's/^"\(.*\)"$/\1/' -e "s/^'\(.*\)'\$/\1/")
+    if [ -n "$value" ]; then export "$1=$value"; fi
+  }
+  dotenv E2E_KOEMOJI_TOKEN DISCORD_E2E_APP_TOKEN
+  dotenv E2E_SPEAKER_TOKEN DISCORD_E2E_SPEAKER_TOKEN
+  dotenv E2E_GUILD_ID DISCORD_E2E_GUILD_ID
+  dotenv E2E_VOICE_CHANNEL_ID DISCORD_E2E_VOICE_CHANNEL_ID
+  dotenv E2E_VOICE_CHANNEL_2_ID DISCORD_E2E_VOICE_CHANNEL_2_ID
+  dotenv E2E_TEXT_CHANNEL_ID DISCORD_E2E_TEXT_CHANNEL_ID
+  dotenv E2E_KOEMOJI_USER_ID DISCORD_E2E_KOEMOJI_USER_ID
+fi
+
+# 必須の設定が欠けていたら、飛ばさずに失敗させる(CI では、設定がなければジョブごと skipped になるので、ここへは来ない)。
+for name in E2E_KOEMOJI_TOKEN E2E_SPEAKER_TOKEN E2E_GUILD_ID E2E_VOICE_CHANNEL_ID E2E_TEXT_CHANNEL_ID E2E_KOEMOJI_USER_ID; do
+  if [ -z "${!name:-}" ]; then echo "::error::$name is required" >&2; exit 1; fi
+done
 
 export E2E_DATA_DIR="${E2E_DATA_DIR:-$(mktemp -d)}"
 export E2E_MODELS_DIR="${E2E_MODELS_DIR:-$PWD/e2e/.cache/models}"

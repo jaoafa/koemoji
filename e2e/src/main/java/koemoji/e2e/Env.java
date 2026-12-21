@@ -16,6 +16,12 @@ final class Env {
     return v.trim();
   }
 
+  /** 未設定または空なら empty。 */
+  java.util.OptionalLong optionalLong(String key) {
+    String v = source.apply(key);
+    return v == null || v.isBlank() ? java.util.OptionalLong.empty() : java.util.OptionalLong.of(getLong(key));
+  }
+
   long getLong(String key) {
     try { return Long.parseLong(get(key)); }
     catch (NumberFormatException e) { throw new IllegalStateException(key + " must be an integer"); }

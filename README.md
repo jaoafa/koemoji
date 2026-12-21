@@ -250,13 +250,14 @@ docker compose run --rm koemoji replay \
 | シークレット | `E2E_KOEMOJI_TOKEN` | koemoji 用 Bot のトークン |
 | シークレット | `E2E_SPEAKER_TOKEN` | 発話側 Bot のトークン |
 | 変数 | `E2E_GUILD_ID` | テスト用ギルドの ID |
-| 変数 | `E2E_VOICE_CHANNEL_ID`、`E2E_VOICE_CHANNEL_2_ID` | ボイスチャンネルの ID |
+| 変数 | `E2E_VOICE_CHANNEL_ID` | ボイスチャンネルの ID |
+| 変数(任意) | `E2E_VOICE_CHANNEL_2_ID` | 2 つ目のボイスチャンネルの ID。未設定なら、チャンネル移動の手順を飛ばします |
 | 変数 | `E2E_TEXT_CHANNEL_ID` | 文字起こし先のテキストチャンネルの ID |
 | 変数 | `E2E_KOEMOJI_USER_ID` | koemoji 用 Bot のユーザー ID |
 
 fork の PR で実行するときは、必須レビュアーつきの Environment `fork-pr-e2e` も作ります。承認者は、E2E のコードを含む PR の差分を読んでから承認してください。承認後の fork のコードは、トークンを読める状態で動きます。Environment `fork-pr-e2e` が未作成または必須レビュアーなしのままだと、承認なしで fork のコードがトークンを読めてしまうので、必ず設定してください。
 
-シークレットが未設定の間は、E2E のジョブは警告を出して何もせずに終わります。準備が済んだら、このスキップ(`e2e/run.sh` の冒頭)を残すか外すかを決めてください。残すと、シークレットが失効しても検出できません。
+Environment `e2e` のシークレットと変数が揃っていないと、`e2e-config` ジョブが警告を出し、E2E のジョブは成功ではなくジョブごと skipped になります。ローカルで `e2e/run.sh` を実行して設定が欠けているときは、飛ばさずに失敗します。ローカルでは、リポジトリ直下(worktree では本体の clone 直下)の `.env` の `DISCORD_E2E_*` を読みます(`APP_TOKEN`、`SPEAKER_TOKEN`、`GUILD_ID`、`VOICE_CHANNEL_ID`、`VOICE_CHANNEL_2_ID`、`TEXT_CHANNEL_ID`、`KOEMOJI_USER_ID`)。`.env` はコミットしません。
 
 ### 実行するタイミング
 

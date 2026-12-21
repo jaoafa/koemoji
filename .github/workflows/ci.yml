@@ -74,10 +74,42 @@ jobs:
     steps:
       - run: echo "E2E approval gate passed"
 
-  e2e:
-    name: Real Discord E2E
+  # Environment e2e のシークレットと変数が揃っているかを出力する。揃っていなければ、e2e ジョブは成功ではなく skipped になる。
+  # シークレットは job の if では参照できないので、Environment を指定したこのジョブで調べる(コードのチェックアウトはしない)。
+  e2e-config:
+    name: E2E configuration
     needs: e2e-gate
     if: needs.e2e-gate.result == 'success'
+    runs-on: ubuntu-latest
+    environment: e2e
+    permissions: {}
+    outputs:
+      enabled: ${{ steps.check.outputs.enabled }}
+    steps:
+      - id: check
+        run: |
+          missing=""
+          for name in E2E_KOEMOJI_TOKEN E2E_SPEAKER_TOKEN E2E_GUILD_ID E2E_VOICE_CHANNEL_ID E2E_TEXT_CHANNEL_ID E2E_KOEMOJI_USER_ID; do
+            [ -n "${!name}" ] || missing="$missing $name"
+          done
+          if [ -n "$missing" ]; then
+            echo "::warning::E2E is not configured (missing:$missing); the E2E job is skipped"
+            echo "enabled=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          E2E_KOEMOJI_TOKEN: ${{ secrets.E2E_KOEMOJI_TOKEN }}
+          E2E_SPEAKER_TOKEN: ${{ secrets.E2E_SPEAKER_TOKEN }}
+          E2E_GUILD_ID: ${{ vars.E2E_GUILD_ID }}
+          E2E_VOICE_CHANNEL_ID: ${{ vars.E2E_VOICE_CHANNEL_ID }}
+          E2E_TEXT_CHANNEL_ID: ${{ vars.E2E_TEXT_CHANNEL_ID }}
+          E2E_KOEMOJI_USER_ID: ${{ vars.E2E_KOEMOJI_USER_ID }}
+
+  e2e:
+    name: Real Discord E2E
+    needs: [e2e-gate, e2e-config]
+    if: needs.e2e-gate.result == 'success' && needs.e2e-config.outputs.enabled == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30  # 暫定値。PoC でジョブ全体の所要時間を測って見直す
     environment: e2e

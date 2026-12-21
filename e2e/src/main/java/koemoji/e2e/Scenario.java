@@ -22,7 +22,8 @@ final class Scenario {
   private Scenario() {}
 
   static void run(Env env) throws Exception {
-    long voice1 = env.getLong("E2E_VOICE_CHANNEL_ID"), voice2 = env.getLong("E2E_VOICE_CHANNEL_2_ID");
+    long voice1 = env.getLong("E2E_VOICE_CHANNEL_ID");
+    var voice2 = env.optionalLong("E2E_VOICE_CHANNEL_2_ID");  // 2 つ目のチャンネルがないギルドでは、移動の手順だけを飛ばす
     try (var speaker = new Speaker(env)) {
       try {
         steps(speaker, voice1, voice2);
@@ -34,7 +35,7 @@ final class Scenario {
     }
   }
 
-  private static void steps(Speaker speaker, long voice1, long voice2) throws Exception {
+  private static void steps(Speaker speaker, long voice1, java.util.OptionalLong voice2) throws Exception {
     step("1: join voice channel 1 and see koemoji there");
     speaker.join(speaker.channel(voice1), CONNECT);
     speaker.await(KOEMOJI_JOINS, "koemoji in the voice channel", () -> speaker.koemojiChannelId() == voice1);
@@ -49,10 +50,17 @@ final class Scenario {
       speaker.join(speaker.channel(voice1), CONNECT);
       Thread.sleep(EPOCH_SETTLE.toMillis());
     }
-    speaker.join(speaker.channel(voice2), CONNECT);
-    Thread.sleep(EPOCH_SETTLE.toMillis());
-    speaker.join(speaker.channel(voice1), CONNECT);
-    Thread.sleep(EPOCH_SETTLE.toMillis());
+    if (voice2.isPresent()) {
+      // JDA の openAudioConnection による直接の移動は DISCONNECTED_KICKED_FROM_CHANNEL になるので、退出してから入る
+      speaker.leave(CONNECT);
+      speaker.join(speaker.channel(voice2.getAsLong()), CONNECT);
+      Thread.sleep(EPOCH_SETTLE.toMillis());
+      speaker.leave(CONNECT);
+      speaker.join(speaker.channel(voice1), CONNECT);
+      Thread.sleep(EPOCH_SETTLE.toMillis());
+    } else {
+      log.warn("E2E_VOICE_CHANNEL_2_ID is not set; skipping the move to the second voice channel");
+    }
 
     step("4: the speaker connection stays up");
     Thread.sleep(HOLD.toMillis());

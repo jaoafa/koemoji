@@ -21,7 +21,7 @@ final class Cleanup {
   static void run(Env env) {
     JDA jda = null;
     try {
-      jda = JDABuilder.createLight(env.get("E2E_SPEAKER_TOKEN"), GatewayIntent.GUILD_MESSAGES).build().awaitReady();
+      jda = JDABuilder.createLight(env.get("E2E_SPEAKER_TOKEN"), GatewayIntent.GUILD_VOICE_STATES, GatewayIntent.GUILD_MESSAGES).build().awaitReady();
       var guild = jda.getGuildById(env.getLong("E2E_GUILD_ID"));
       if (guild == null) { log.warn("cleanup: the speaker bot cannot see the guild"); return; }
       jda.getDirectAudioController().disconnect(guild);
