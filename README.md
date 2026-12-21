@@ -56,7 +56,7 @@ Discord 上で、文字起こしを投稿したいテキストチャンネルで
 | `UPDATE_CONTROL_SECRET` | (空) | updater とアプリ間の更新制御 API 認証に使う共有 secret。空の場合は自動更新を無効にします |
 | `MODE` | `all` | `all`、`capture`、`worker` のいずれか。分けるとワーカーだけをスケールできます。両者は `QUEUE_DB` と `AUDIO_DIR` を共有します |
 | `ASR_ENGINES` | `sensevoice` | すべての発話を送るエンジン(カンマ区切り) |
-| `MESSAGE_FORMAT` | `` `{user}`: `{text}` `` | 投稿メッセージの書式。`{user}`、`{text}`、`{engine}` が使えます。同じ投稿先 channel を使う engine が複数あり、書式に `{engine}` が無い場合は先頭に `[engine 名] ` が付きます |
+| `MESSAGE_FORMAT` | `` `{user}`: `{text}` `` | 投稿メッセージの書式。`{user}`、`{text}`、`{engine}` が使えます。既定以外の書式では、`{user}` と `{text}` の Markdown は無効化されて投稿されます(`` `{text}` `` のようにコードスパンで囲むと、エスケープのバックスラッシュが見えます)。同じ投稿先 channel を使う engine が複数あり、書式に `{engine}` が無い場合は先頭に `[engine 名] ` が付きます |
 | `WORKER_ENGINES` | `ASR_ENGINES` と同じ | 1 エントリにつきワーカースレッドを 1 つ起動します。`name:N` で N 個 |
 | `ASR_THREADS` | `4` | ワーカー 1 つあたりの ONNX スレッド数 |
 | `ASR_LANGUAGE` | `ja` | SenseVoice / Whisper への言語ヒント(空なら自動判定) |
@@ -114,7 +114,7 @@ Discord 上で、文字起こしを投稿したいテキストチャンネルで
 | `MAX_UTTERANCE_MS` | `30000` | この長さで発話を確定し、続きを新しい発話として扱います |
 | `VAD_THRESHOLD` | `0.5` | Silero の発話確率のしきい値 |
 | `VAD_START_MS` / `VAD_END_SILENCE_MS` / `VAD_PREROLL_MS` | `96` / `1000` / `320` | 発話開始とみなす連続長、発話終了とみなす無音長、開始検出より前に残しておく音声の長さ |
-| `MIN_UTTERANCE_MS` | `300` | これより短い発話は捨てます |
+| `MIN_UTTERANCE_MS` | `300` | これより短い発話は捨てます。ただし partial をすでに登録した発話は、短くても final で閉じます |
 | `AUDIO_TTL_MIN` / `FAILED_AUDIO_TTL_MIN` | `30` / `1440` | すべての final が確定してから、音声を削除するまでの時間 |
 | `RETRY_MAX` / `RETRY_BACKOFF_MS` | `5` / `2000` | final ジョブの再試行回数と、指数バックオフの基準時間 |
 

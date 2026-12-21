@@ -175,8 +175,8 @@ final class Transcripts {
       MessageChannel ch = channelId == null ? null : channels.apply(channelId);
       if (ch != null) {
         boolean defaultFormat = c.messageFormat().equals(Config.DEFAULT_MESSAGE_FORMAT);
-        String user = defaultFormat ? escapeCodeSpan(u.name) : escapeName(u.name);
-        String text = defaultFormat ? escapeCodeSpan(group.stableText) : group.stableText;
+        String user = escapeText(defaultFormat, u.name);
+        String text = escapeText(defaultFormat, group.stableText);
         boolean sharesDestination = u.routes.values().stream().filter(channelId::equals).count() > 1;
         String body = renderMessage(engine, user, text, sharesDestination, group, defaultFormat);
         Long messageId = group.messageId;
@@ -247,7 +247,9 @@ final class Transcripts {
     String suffix = confidence == null ? "" : " (" + Math.round(confidence * 100) + "%)";
     int maxBodyLength = 2000 - suffix.length();
     if (body.length() > maxBodyLength) {
-      body = defaultFormat ? body.substring(0, maxBodyLength - 1) + "`" : body.substring(0, maxBodyLength);
+      int end = defaultFormat ? maxBodyLength - 1 : maxBodyLength;
+      if (Character.isHighSurrogate(body.charAt(end - 1))) end--;
+      body = body.substring(0, end) + (defaultFormat ? "`" : "");
     }
     return body + suffix;
   }
@@ -267,6 +269,11 @@ final class Transcripts {
   }
 
   private static String escapeCodeSpan(String value) { return value.replace('`', '｀'); }
+
+  /** 既定の書式はコードスパンで囲むのでバッククォートだけ、カスタム書式は発話内容も Markdown ごと無効化する。 */
+  private static String escapeText(boolean defaultFormat, String value) {
+    return defaultFormat ? escapeCodeSpan(value) : escapeName(value);
+  }
 
   private static String normalizeForDisplay(String value) {
     String text = stripUnicodeWhitespace(value == null ? "" : value);
@@ -431,12 +438,11 @@ final class Transcripts {
     }
 
     boolean defaultFormat = c.messageFormat().equals(Config.DEFAULT_MESSAGE_FORMAT);
-    String user = defaultFormat ? escapeCodeSpan(u.name) : escapeName(u.name);
+    String user = escapeText(defaultFormat, u.name);
     boolean sharesDestination = u.routes.values().stream().filter(channelId::equals).count() > 1;
     String pendingText = joinText(group.stableText, group.activeText);
     if (pendingText.length() > 0) {
-      String pendingTranscript = defaultFormat ? escapeCodeSpan(pendingText) : pendingText;
-      String pendingBody = render(engine, user, pendingTranscript, sharesDestination);
+      String pendingBody = render(engine, user, escapeText(defaultFormat, pendingText), sharesDestination);
       if (pendingBody.length() > 2000 && !group.stableText.isEmpty()) {
         Group split = new Group();
         split.activeText = text;
@@ -484,8 +490,7 @@ final class Transcripts {
       return;
     }
 
-    String transcript = defaultFormat ? escapeCodeSpan(combined) : combined;
-    String body = renderMessage(engine, user, transcript, sharesDestination, group, defaultFormat);
+    String body = renderMessage(engine, user, escapeText(defaultFormat, combined), sharesDestination, group, defaultFormat);
 
     Group currentGroup = group;
     currentGroup.inflight = true;
