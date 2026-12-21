@@ -1,0 +1,20 @@
+# 実 Discord の E2E テスト用。koemoji のサービスだけを起動する(既存の compose の updater は Docker socket をマウントするので、E2E では起動しない)。
+name: koemoji-e2e
+
+services:
+  koemoji:
+    image: ${KOEMOJI_IMAGE:-koemoji:e2e}
+    restart: "no"
+    stop_grace_period: 30s
+    env_file: koemoji.env
+    environment:
+      DISCORD_TOKEN: ${E2E_KOEMOJI_TOKEN:?E2E_KOEMOJI_TOKEN is required}
+      E2E_GUILD_ID: ${E2E_GUILD_ID:?E2E_GUILD_ID is required}
+      E2E_VOICE_CHANNEL_ID: ${E2E_VOICE_CHANNEL_ID:?E2E_VOICE_CHANNEL_ID is required}
+      E2E_ENGINE_CHANNELS: ${E2E_ENGINE_CHANNELS:?E2E_ENGINE_CHANNELS is required}
+      # JVM がクラッシュしたとき、hs_err ファイルをホストから確認できる /data へ出す
+      JAVA_TOOL_OPTIONS: -XX:ErrorFile=/data/hs_err_pid%p.log
+    volumes:
+      - ${E2E_DATA_DIR:?E2E_DATA_DIR is required}:/data
+      # モデルは初回起動時にここへダウンロードされる。CI では actions/cache に載せる
+      - ${E2E_MODELS_DIR:?E2E_MODELS_DIR is required}:/data/models

@@ -46,3 +46,6 @@ data/
 ### koemoji ###
 .env
 .idea/
+
+### e2e ###
+e2e/out/

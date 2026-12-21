@@ -45,6 +45,13 @@ public final class Main {
   static void validate(Config c) {
     if (!java.util.Set.of("all", "capture", "worker").contains(c.mode()))
       throw new IllegalStateException("MODE must be all, capture or worker: " + c.mode());
+    if (c.e2e().isPresent() && !c.capture()) throw new IllegalStateException("E2E_MODE requires MODE=all or MODE=capture");
+    // 投稿先のないエンジンは E2E で確認できず、ASR_ENGINES にないエンジンの投稿先は使われないので、黙って食い違わせない
+    c.e2e().ifPresent(t -> {
+      var engines = new java.util.TreeSet<>(c.engines());
+      if (!engines.equals(new java.util.TreeSet<>(t.engineChannels().keySet())))
+        throw new IllegalStateException("E2E_ENGINE_CHANNELS must name exactly the engines in ASR_ENGINES: " + engines);
+    });
     if (c.engines().isEmpty()) throw new IllegalStateException("ASR_ENGINES must name at least one engine");
     if (c.worker() && c.workerEngines().isEmpty()) throw new IllegalStateException("WORKER_ENGINES must name at least one worker (count >= 1)");
     if (c.maxUtteranceMs() <= 0) throw new IllegalStateException("MAX_UTTERANCE_MS must be positive: " + c.maxUtteranceMs());
