@@ -33,6 +33,65 @@ class UserPipelineDrainTest {
     assertTrue(field(handler.getClass(), "accepting").getBoolean(handler));
   }
 
+  @Test void closingAPipelineAgainSucceeds() throws Exception {
+    UserPipeline pipeline = fixture().pipeline();
+
+    assertFalse(pipeline.closeForDrain());
+    assertTrue(pipeline.closeForDrain());
+  }
+
+  @Test void aDrainFailureDoesNotFailTheNextDrainOnceTheCauseIsGone() throws Exception {
+    Fixture fixture = fixture();
+    Bot bot = new Bot(fixture.config(), fixture.db());
+    Object handler = handler(bot);
+    ((Map<Long, UserPipeline>) field(handler.getClass(), "users").get(handler)).put(1L, fixture.pipeline());
+    ((Map<Long, Object>) field(Bot.class, "handlers").get(bot)).put(1L, handler);
+
+    assertFalse(bot.beginDrain());
+
+    bot.resumeDrain();
+    try (var connection = DriverManager.getConnection("jdbc:sqlite:" + fixture.config().queueDb());
+        var statement = connection.createStatement()) {
+      statement.execute("DROP TRIGGER reject_final");
+    }
+    ((Map<Long, UserPipeline>) field(handler.getClass(), "users").get(handler)).put(2L, speaking(fixture.config(), fixture.db()));
+
+    assertTrue(bot.beginDrain());
+  }
+
+  @Test void aDrainThatFailedBeforeDoesNotMakeTheUpdateDrainRefuseTheNextBegin() throws Exception {
+    Fixture fixture = fixture();
+    Bot bot = new Bot(fixture.config(), fixture.db());
+    Object handler = handler(bot);
+    ((Map<Long, UserPipeline>) field(handler.getClass(), "users").get(handler)).put(1L, fixture.pipeline());
+    ((Map<Long, Object>) field(Bot.class, "handlers").get(bot)).put(1L, handler);
+    var drain = new UpdateDrain(fixture.db(), bot, null);
+
+    assertFalse(drain.begin());
+    assertEquals(UpdateDrain.Phase.FAILED, drain.status().phase());
+
+    try (var connection = DriverManager.getConnection("jdbc:sqlite:" + fixture.config().queueDb());
+        var statement = connection.createStatement()) {
+      statement.execute("DROP TRIGGER reject_final");
+    }
+    assertTrue(drain.begin());
+  }
+
+  @Test void aFileThatFailsToCloseStillSucceedsWhenTheFinalIsRegistered() throws Exception {
+    Fixture fixture = fixture();
+    try (var connection = DriverManager.getConnection("jdbc:sqlite:" + fixture.config().queueDb());
+        var statement = connection.createStatement()) {
+      statement.execute("DROP TRIGGER reject_final");
+    }
+    UserPipeline pipeline = speaking(fixture.config(), fixture.db());
+    field(UserPipeline.class, "out").set(pipeline, new java.io.OutputStream() {
+      @Override public void write(int b) {}
+      @Override public void close() throws java.io.IOException { throw new java.io.IOException("disk full"); }
+    });
+
+    assertTrue(pipeline.closeForDrain());
+  }
+
   private record Fixture(Config config, Db db, UserPipeline pipeline) {}
 
   private static Fixture fixture() throws Exception {
@@ -51,13 +110,17 @@ class UserPipelineDrainTest {
       statement.execute("CREATE TRIGGER reject_final BEFORE INSERT ON jobs WHEN NEW.is_final=1 "
           + "BEGIN SELECT RAISE(ABORT, 'test failure'); END");
     }
+    return new Fixture(config, db, speaking(config, db));
+  }
+
+  private static UserPipeline speaking(Config config, Db db) {
     var pipeline = new UserPipeline(config, db, "test", id -> {}, new UserPipeline.VadDetector() {
       @Override public float compute(float[] samples) { return 1; }
       @Override public void reset() {}
       @Override public void release() {}
     });
     pipeline.accept(new byte[UserPipeline.WIN * 3 * 4 * 5]);
-    return new Fixture(config, db, pipeline);
+    return pipeline;
   }
 
   private static Object handler(Bot bot) throws Exception {

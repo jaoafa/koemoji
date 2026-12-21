@@ -84,4 +84,10 @@ class BotTest {
 
     assertEquals(10L, db.channelOf(1));
   }
+
+  @Test void shutdownRunsTheRemainingStepsWhenOneFails() {
+    var ran = new java.util.ArrayList<String>();
+    Bot.runAll(() -> ran.add("first"), () -> { throw new IllegalStateException("boom"); }, () -> ran.add("last"));
+    assertEquals(List.of("first", "last"), ran);
+  }
 }

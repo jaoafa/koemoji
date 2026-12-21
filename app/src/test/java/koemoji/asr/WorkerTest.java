@@ -4,6 +4,10 @@ import static org.junit.jupiter.api.Assertions.*;
 
 import java.util.Arrays;
 import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import koemoji.queue.Db;
 import koemoji.Config;
 import org.junit.jupiter.api.Test;
 
@@ -201,5 +205,45 @@ class WorkerTest {
     float[] x = filled(0.25f, 8);
     assertArrayEquals(Worker.pad(x, 300), Worker.preprocess(x, c, "sensevoice"));
     assertArrayEquals(Worker.pad(x, 300), Worker.preprocess(x, c, "reazon-ja"));
+  }
+
+  private static final Db.Job JOB = new Db.Job(1, "u", 1, true, "/x", 0, 0, 0);
+
+  @Test void aWorkerInTheMiddleOfAClaimIsNotIdle() throws Exception {
+    var worker = new Worker();
+    var inClaim = new CountDownLatch(1);
+    var release = new CountDownLatch(1);
+    var caller = new Thread(() -> worker.tryClaim(() -> {
+      inClaim.countDown();
+      try { release.await(); } catch (InterruptedException e) { throw new IllegalStateException(e); }
+      return Optional.empty();
+    }));
+    caller.start();
+    assertTrue(inClaim.await(5, TimeUnit.SECONDS));
+    assertFalse(worker.isIdle());
+    release.countDown();
+    caller.join(5_000);
+    assertTrue(worker.isIdle());
+  }
+
+  @Test void aClaimedJobKeepsTheWorkerBusyUntilItIsReleased() {
+    var worker = new Worker();
+    assertEquals(Optional.of(JOB), worker.tryClaim(() -> Optional.of(JOB)));
+    assertFalse(worker.isIdle());
+  }
+
+  @Test void noClaimIsAttemptedWhileClaimsAreStopped() {
+    var worker = new Worker();
+    worker.stopClaims();
+    assertEquals(Optional.empty(), worker.tryClaim(() -> { throw new AssertionError("claimed while stopped"); }));
+    assertTrue(worker.isIdle());
+    worker.resumeClaims();
+    assertEquals(Optional.of(JOB), worker.tryClaim(() -> Optional.of(JOB)));
+  }
+
+  @Test void aFailingClaimDoesNotLeaveTheWorkerBusy() {
+    var worker = new Worker();
+    assertThrows(IllegalStateException.class, () -> worker.tryClaim(() -> { throw new IllegalStateException("db busy"); }));
+    assertTrue(worker.isIdle());
   }
 }

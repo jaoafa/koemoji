@@ -1,6 +1,7 @@
 package koemoji.capture;
 
 import koemoji.Config;
+import koemoji.UpdateDrain;
 import koemoji.queue.Db;
 
 import java.util.*;
@@ -31,7 +32,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /** Discord 側の処理。自動参加・移動・退出(jaoafa/ChatWatcher 方式)、/register /unregister /join /leave、ユーザーごとの音声取得を担う。認識結果の投稿は {@link Transcripts} が行う。 */
-public final class Bot extends ListenerAdapter {
+public final class Bot extends ListenerAdapter implements UpdateDrain.Capture {
   private static final Logger log = LoggerFactory.getLogger(Bot.class);
 
   private static final long IDLE_EVICT_MS = 5 * 60_000;
@@ -43,20 +44,20 @@ public final class Bot extends ListenerAdapter {
   private volatile JDA jda;
   private volatile Transcripts transcripts;
   private volatile boolean draining;
-  private volatile boolean drainSucceeded = true;
+  private volatile Long e2eGuildId;
 
   public Bot(Config c, Db db) { this.c = c; this.db = db; }
 
   public boolean connected() { return jda != null && jda.getStatus() == JDA.Status.CONNECTED; }
   public long activePipelines() { return handlers.values().stream().mapToLong(Handler::size).sum(); }
   public long transcriptInflight() { return transcripts == null ? 0 : transcripts.inflightCount(); }
-  public boolean drainSucceeded() { return drainSucceeded; }
 
-  public synchronized void beginDrain() {
+  /** @return すべてのユーザーの発話を閉じて final を登録できたなら true。失敗はこの drain の結果で、次の drain には持ち越さない */
+  public synchronized boolean beginDrain() {
     draining = true;
     boolean succeeded = true;
     for (Handler handler : handlers.values()) succeeded &= handler.drain();
-    if (!succeeded) drainSucceeded = false;
+    return succeeded;
   }
 
   public synchronized void resumeDrain() {
@@ -253,12 +254,43 @@ public final class Bot extends ListenerAdapter {
     });
     log.info("e2e: joining voice channel={}", voice.getId());
     connect(g, voice);
-    Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-      db.unregister(g.getIdLong());
-      log.info("e2e: unregistered guild={}", g.getId());
-      try { disconnect(g); }
-      catch (RuntimeException e) { log.warn("e2e: disconnect on shutdown failed", e); }  // 登録解除のログは run.sh が必須とするので、先に出す
-    }, "e2e-unregister"));
+    e2eGuildId = g.getIdLong();
+  }
+
+  /**
+   * SIGTERM で呼ぶ。開いている発話に final を登録し、JDA を止める。
+   * drain 中に終了を求められても止まらないよう、beginDrain と同じモニターは取らない。
+   */
+  public void stop() {
+    JDA j = jda;
+    if (j == null) return;
+    runAll(
+        this::unregisterE2e,  // run.sh が必須とするログなので、切断より先に出す
+        () -> runAll(List.copyOf(handlers.keySet()).stream().<Runnable>map(id -> () -> closeGuild(j, id)).toArray(Runnable[]::new)),
+        sched::shutdownNow,
+        j::shutdown);
+  }
+
+  private void unregisterE2e() {
+    Long id = e2eGuildId;
+    if (id == null) return;
+    db.unregister(id);
+    log.info("e2e: unregistered guild={}", id);
+  }
+
+  private void closeGuild(JDA j, long guildId) {
+    Guild g = j.getGuildById(guildId);
+    if (g != null) { disconnect(g); return; }
+    Handler h = handlers.remove(guildId);
+    if (h != null) h.close();
+  }
+
+  /** どれかの段階が失敗しても、残りの段階を実行する。 */
+  static void runAll(Runnable... steps) {
+    for (Runnable step : steps) {
+      try { step.run(); }
+      catch (RuntimeException e) { log.warn("shutdown step failed", e); }
+    }
   }
 
   enum Move { NONE, JOIN, LEAVE }
