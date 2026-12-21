@@ -176,5 +176,221 @@ class UpdaterTests(unittest.TestCase):
             self.assertEqual(2, events.count("up"))
 
 
+class FailedReleaseFlowTests(unittest.TestCase):
+    def setUp(self):
+        self._directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self._directory.cleanup)
+        self.state = Path(self._directory.name)
+
+    def updater(self, compose=None, release="v2.0.0"):
+        updater = Updater(compose, Journal(self.state / "transaction.json"), "secret", sleep=lambda _: None)
+        updater.latest_release = lambda: release
+        return updater
+
+    def compose(self):
+        events = []
+
+        class FakeCompose:
+            def config(self):
+                return config_for(service())
+
+            def current_images(self, services):
+                return {"koemoji": {"image_id": "prior-id", "version": "v1.0.0"}}
+
+            def pull(self, services):
+                events.append("pull")
+
+            def image_metadata(self, image):
+                return {"image_id": "target-id", "version": "v2.0.0", "repo_digests": []}
+
+            def kill(self, services):
+                events.append("kill")
+
+            def up(self, services):
+                events.append("up")
+
+            def tag(self, image_id, image_ref):
+                events.append("rollback-tag")
+
+        compose = FakeCompose()
+        compose.events = events
+        return compose
+
+    def record(self, content):
+        (self.state / "failed-release.json").write_text(content, encoding="utf-8")
+
+    def test_failed_health_check_records_release_before_rollback(self):
+        compose = self.compose()
+        recorded_before_rollback = []
+        compose.kill = lambda services: recorded_before_rollback.append(
+            (self.state / "failed-release.json").exists())
+        updater = self.updater(compose)
+        updater._drain = lambda services: True
+        health = iter((False, True))
+        updater._healthy = lambda *args, **kwargs: next(health)
+
+        self.assertTrue(updater.check())
+
+        self.assertEqual({"release": "v2.0.0"}, json.loads((self.state / "failed-release.json").read_text()))
+        self.assertEqual([False, True], recorded_before_rollback)
+
+    def test_release_is_not_retried_after_rollback(self):
+        for failed, release in (("v2.0.0", "v2.0.0"), ("v2.0.0", "v1.5.0")):
+            with self.subTest(failed=failed, release=release):
+                self.record(json.dumps({"release": failed}))
+                compose = self.compose()
+                updater = self.updater(compose, release)
+
+                self.assertFalse(updater.check())
+                self.assertEqual([], compose.events)
+                self.assertIsNone(updater.journal.read())
+
+    def test_failure_record_survives_updater_restart(self):
+        compose = self.compose()
+        updater = self.updater(compose)
+        updater._drain = lambda services: True
+        health = iter((False, True))
+        updater._healthy = lambda *args, **kwargs: next(health)
+        updater._rollback = lambda transaction, services: None
+        updater.resume({
+            "id": "test", "release": "v2.0.0", "image": DEFAULT_IMAGE,
+            "services": [Service("koemoji", "all", DEFAULT_IMAGE, 8080).__dict__],
+            "previous": {"koemoji": {"image_id": "prior-id", "version": "v1.0.0"}},
+            "target": {"image_id": "target-id"}, "phase": "HEALTHCHECK",
+        })
+
+        restarted = self.updater(self.compose())
+        self.assertFalse(restarted.check())
+        self.assertIsNone(restarted.journal.read())
+
+    def test_newer_release_than_failed_one_is_applied(self):
+        self.record(json.dumps({"release": "v2.0.0"}))
+        compose = self.compose()
+        updater = self.updater(compose, "v2.0.1")
+        updater._drain = lambda services: True
+        updater._healthy = lambda *args, **kwargs: True
+        updater.compose.image_metadata = lambda image: {"image_id": "t", "version": "v2.0.1", "repo_digests": []}
+
+        self.assertTrue(updater.check())
+        self.assertEqual(["pull", "kill", "up"], compose.events)
+
+    def test_unusable_failure_record_is_ignored(self):
+        for content in ("{}", '{"release": 2}', '{"release": "latest"}'):
+            with self.subTest(content=content):
+                self.record(content)
+                compose = self.compose()
+                updater = self.updater(compose)
+                updater._drain = lambda services: True
+                updater._healthy = lambda *args, **kwargs: True
+
+                self.assertTrue(updater.check())
+                self.assertIn("pull", compose.events)
+
+    def test_corrupt_failure_record_is_quarantined_and_ignored(self):
+        for content in ("{", "[]"):
+            with self.subTest(content=content):
+                self.record(content)
+                compose = self.compose()
+                updater = self.updater(compose)
+                updater._drain = lambda services: True
+                updater._healthy = lambda *args, **kwargs: True
+
+                with self.assertLogs("koemoji-updater", "ERROR"):
+                    self.assertTrue(updater.check())
+                self.assertEqual(content, (self.state / "failed-release.json.corrupt").read_text())
+
+    def test_rollback_is_not_entered_when_recording_fails(self):
+        compose = self.compose()
+        updater = self.updater(compose)
+        updater._failed_journal = lambda: self.fail_write()
+        updater._healthy = lambda *args, **kwargs: False
+        transaction = {
+            "id": "test", "release": "v2.0.0", "image": DEFAULT_IMAGE,
+            "services": [Service("koemoji", "all", DEFAULT_IMAGE, 8080).__dict__],
+            "previous": {}, "target": {"image_id": "target-id"}, "phase": "HEALTHCHECK",
+        }
+        updater.journal.write(transaction)
+
+        with self.assertRaises(OSError):
+            updater.resume(transaction)
+        self.assertEqual("HEALTHCHECK", updater.journal.read()["phase"])
+
+    @staticmethod
+    def fail_write():
+        class Failing:
+            def write(self, _):
+                raise OSError("disk full")
+
+        return Failing()
+
+
+class JournalCorruptionTests(unittest.TestCase):
+    def test_corrupt_file_is_quarantined(self):
+        for content in (b"{", b"[]", b"\xff\xfe"):
+            with self.subTest(content=content), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "transaction.json"
+                path.write_bytes(content)
+
+                with self.assertLogs("koemoji-updater", "ERROR"):
+                    self.assertIsNone(Journal(path).read())
+                self.assertFalse(path.exists())
+                self.assertEqual(content, (Path(directory) / "transaction.json.corrupt").read_bytes())
+
+
+class CycleTests(unittest.TestCase):
+    def updater(self, directory):
+        return Updater(None, Journal(Path(directory) / "transaction.json"), "secret", sleep=lambda _: None)
+
+    def test_unexpected_errors_are_logged_and_retried_after_a_minute(self):
+        for error in (KeyError("services"), json.JSONDecodeError("bad", "", 0), UpdateError("boom")):
+            with self.subTest(error=error), tempfile.TemporaryDirectory() as directory:
+                updater = self.updater(directory)
+
+                def fail():
+                    raise error
+
+                updater.check = fail
+                with self.assertLogs("koemoji-updater", "ERROR") as logs:
+                    self.assertEqual(60, updater.cycle())
+                self.assertIsNotNone(logs.records[0].exc_info)
+
+    def test_resume_error_is_logged_and_retried_after_a_minute(self):
+        with tempfile.TemporaryDirectory() as directory:
+            updater = self.updater(directory)
+            updater.journal.write({"phase": "PULLING"})
+
+            with self.assertLogs("koemoji-updater", "ERROR") as logs:
+                self.assertEqual(60, updater.cycle())
+            self.assertIsInstance(logs.records[0].exc_info[1], KeyError)
+
+    def test_journal_is_resumed_then_checked_after_a_minute(self):
+        with tempfile.TemporaryDirectory() as directory:
+            updater = self.updater(directory)
+            updater.journal.write({"phase": "DONE"})
+            resumed = []
+            updater.resume = resumed.append
+
+            self.assertEqual(60, updater.cycle())
+            self.assertEqual([{"phase": "DONE"}], resumed)
+
+    def test_idle_cycle_checks_for_updates_every_ten_minutes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            updater = self.updater(directory)
+            updater.check = lambda: False
+
+            self.assertEqual(600, updater.cycle())
+
+    def test_corrupt_journal_does_not_block_check(self):
+        with tempfile.TemporaryDirectory() as directory:
+            updater = self.updater(directory)
+            updater.journal.path.write_text("{", encoding="utf-8")
+            checked = []
+            updater.check = lambda: checked.append(True) or False
+
+            with self.assertLogs("koemoji-updater", "ERROR"):
+                self.assertEqual(600, updater.cycle())
+            self.assertEqual([True], checked)
+
+
 if __name__ == "__main__":
     unittest.main()

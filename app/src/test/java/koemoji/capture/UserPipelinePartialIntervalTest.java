@@ -64,6 +64,25 @@ class UserPipelinePartialIntervalTest {
     assertEquals(4, jobs("b") - 1);
   }
 
+  @Test void aShortUtteranceThatAlreadyHasAPartialIsClosedWithAFinal() throws Exception {
+    start(Map.of("ASR_PARTIAL_MS_BY_ENGINE", "a:500"));
+    for (int i = 0; i < 8; i++) {
+      clock.addAndGet(20);
+      p.accept(new byte[PACKET_BYTES]);
+    }
+    clock.addAndGet(500);
+    p.tick();
+    clock.addAndGet(1000);
+    p.tick();
+    assertEquals(1, utts.size());
+    assertEquals(2, jobs("a"));
+    assertEquals(1, jobs("b"));
+    var fin = db.claim("w", "a").orElseThrow();
+    assertTrue(fin.isFinal());
+    assertEquals(2, fin.revision());
+    assertTrue(Files.exists(java.nio.file.Path.of(fin.audioPath())));
+  }
+
   @Test void theFinalJobHasTheSameRevisionForEveryEngineAndFollowsAllPartials() throws Exception {
     start(Map.of("ASR_PARTIAL_MS_BY_ENGINE", "a:500"));
     speak(10);
