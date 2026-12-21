@@ -12,8 +12,8 @@ services:
     environment:
       MODE: ${MODE:-all}
       UPDATE_CONTROL_SECRET: ${UPDATE_CONTROL_SECRET:-}
-      HEALTH_PORT: 8080
-      # engine は既定で sensevoice。ASR_ENGINES=a,b で複数のエンジンを比較できる (README 参照)
+      HEALTH_PORT: ${HEALTH_PORT:-8080}
+      # engine は既定で sensevoice。複数のエンジンを比較するときは、.env に ASR_ENGINES=a,b と書く (docs/configuration.md 参照)
       ASR_THREADS: 2
       ASR_LANGUAGE: ja
       ASR_PAD_MS: 300
@@ -22,7 +22,7 @@ services:
     labels:
       io.koemoji.autoupdate: "true"
     expose:
-      - "8080"
+      - "${HEALTH_PORT:-8080}"
     networks:
       - update-control
 
