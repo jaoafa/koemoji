@@ -93,6 +93,7 @@ jobs:
           persist-credentials: false
       # pull_request_target のキャッシュはベースブランチのスコープに書かれ、シークレットを使う後の実行が読む。
       # 承認後に動く fork のコードに書き換えられないよう、pull_request_target ではキャッシュを読むだけにする。
+      # モデルは実行ごとにダウンロードする: fork のコードをチェックアウトする式と同じジョブで actions/cache に書くと、キャッシュ汚染として CodeQL に検出される。
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: 25
@@ -108,11 +109,6 @@ jobs:
           platforms: linux/amd64
           cache-from: type=gha
           cache-to: ${{ github.event_name != 'pull_request_target' && 'type=gha,mode=max' || '' }}
-      - id: models
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: e2e/.cache/models
-          key: e2e-models-${{ hashFiles('app/src/main/java/koemoji/asr/Models.java') }}
       - name: Run the E2E scenario
         run: e2e/run.sh
         env:
@@ -123,12 +119,6 @@ jobs:
           E2E_VOICE_CHANNEL_2_ID: ${{ vars.E2E_VOICE_CHANNEL_2_ID }}
           E2E_TEXT_CHANNEL_ID: ${{ vars.E2E_TEXT_CHANNEL_ID }}
           E2E_KOEMOJI_USER_ID: ${{ vars.E2E_KOEMOJI_USER_ID }}
-      # モデルが取得できていないとき(シークレット未設定でスキップした実行など)は保存しない。同じキーの中身が、後から変わらなくなる。
-      - if: success() && github.event_name != 'pull_request_target' && steps.models.outputs.cache-hit != 'true' && hashFiles('e2e/.cache/models/**') != ''
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: e2e/.cache/models
-          key: e2e-models-${{ hashFiles('app/src/main/java/koemoji/asr/Models.java') }}
       - if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
