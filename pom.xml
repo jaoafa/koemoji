@@ -36,4 +36,13 @@
       </plugins>
     </pluginManagement>
   </build>
+  <profiles>
+    <!-- 実 Discord の E2E 用の発話側 Bot。通常のビルドとテストには含めない: mvn -Pe2e -pl e2e -am package -->
+    <profile>
+      <id>e2e</id>
+      <modules>
+        <module>e2e</module>
+      </modules>
+    </profile>
+  </profiles>
 </project>

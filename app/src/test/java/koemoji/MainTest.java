@@ -153,4 +153,12 @@ class MainTest {
     assertThrows(IllegalStateException.class, () -> Main.validate(config(Map.of("MODE", "workers"))));
     for (String m : new String[] {"all", "capture", "worker"}) assertDoesNotThrow(() -> Main.validate(config(Map.of("MODE", m))));
   }
+
+  @Test void validateRejectsE2eModeWithoutCapture() throws Exception {
+    var e2e = java.util.Map.of("E2E_MODE", "true", "E2E_GUILD_ID", "1", "E2E_VOICE_CHANNEL_ID", "2", "E2E_TEXT_CHANNEL_ID", "3");
+    Main.validate(config(e2e));
+    var worker = new HashMap<>(e2e);
+    worker.put("MODE", "worker");
+    assertThrows(IllegalStateException.class, () -> Main.validate(config(worker)));
+  }
 }

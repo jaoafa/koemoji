@@ -9,7 +9,26 @@ on:
     branches:
       - main
       - master
+    # ドラフトを解除したときにも実 Discord の E2E を動かすため、既定の types に ready_for_review を足す
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+  # fork の PR の E2E 用。シークレットを使えるのは、承認ゲート(Environment fork-pr-e2e)を通った後のジョブだけ
+  pull_request_target:
+    branches:
+      - main
+      - master
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
   merge_group:
+  # 実 Discord の E2E だけを週 1 回(月曜 3:00 JST)動かす
+  schedule:
+    - cron: "0 18 * * 0"
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
@@ -21,6 +40,8 @@ permissions:
 jobs:
   test:
     name: Build and test
+    # pull_request_target はベースのワークフローで fork のコードを動かさないよう、ここでは動かさない
+    if: github.event_name != 'schedule' && github.event_name != 'pull_request_target'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -36,3 +57,92 @@ jobs:
       - run: mvn -B verify
         env:
           REQUIRE_MODEL_TESTS: "1"
+
+  # 実 Discord の E2E を動かすイベントだけを通す。fork の PR は、必須レビュアーつきの Environment の承認が要る(docker.yml と同じ形)。
+  # 同一リポジトリの PR と push と定期実行では environment が空になり、承認なしで通る。merge_group では動かさない。
+  e2e-gate:
+    name: E2E approval gate
+    if: >-
+      github.event_name == 'push' || github.event_name == 'schedule'
+      || (github.event_name == 'pull_request' && !github.event.pull_request.draft
+          && github.event.pull_request.head.repo.full_name == github.repository)
+      || (github.event_name == 'pull_request_target' && !github.event.pull_request.draft
+          && github.event.pull_request.head.repo.full_name != github.repository)
+    runs-on: ubuntu-latest
+    environment: ${{ github.event_name == 'pull_request_target' && 'fork-pr-e2e' || '' }}
+    permissions: {}
+    steps:
+      - run: echo "E2E approval gate passed"
+
+  e2e:
+    name: Real Discord E2E
+    needs: e2e-gate
+    if: needs.e2e-gate.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30  # 暫定値。PoC でジョブ全体の所要時間を測って見直す
+    environment: e2e
+    # テスト用ギルドは 1 つなので、同時に 2 つ動かさない
+    concurrency:
+      group: koemoji-e2e
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # fork のコードは、承認ゲートを通った後のここで初めてチェックアウトする
+          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      # pull_request_target のキャッシュはベースブランチのスコープに書かれ、シークレットを使う後の実行が読む。
+      # 承認後に動く fork のコードに書き換えられないよう、pull_request_target ではキャッシュを読むだけにする。
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          java-version: 25
+          distribution: temurin
+          cache: ${{ github.event_name != 'pull_request_target' && 'maven' || '' }}
+      - run: mvn -B -Pe2e -pl e2e -am verify
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: koemoji:e2e
+          platforms: linux/amd64
+          cache-from: type=gha
+          cache-to: ${{ github.event_name != 'pull_request_target' && 'type=gha,mode=max' || '' }}
+      - id: models
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: e2e/.cache/models
+          key: e2e-models-${{ hashFiles('app/src/main/java/koemoji/asr/Models.java') }}
+      - name: Run the E2E scenario
+        run: e2e/run.sh
+        env:
+          E2E_KOEMOJI_TOKEN: ${{ secrets.E2E_KOEMOJI_TOKEN }}
+          E2E_SPEAKER_TOKEN: ${{ secrets.E2E_SPEAKER_TOKEN }}
+          E2E_GUILD_ID: ${{ vars.E2E_GUILD_ID }}
+          E2E_VOICE_CHANNEL_ID: ${{ vars.E2E_VOICE_CHANNEL_ID }}
+          E2E_VOICE_CHANNEL_2_ID: ${{ vars.E2E_VOICE_CHANNEL_2_ID }}
+          E2E_TEXT_CHANNEL_ID: ${{ vars.E2E_TEXT_CHANNEL_ID }}
+          E2E_KOEMOJI_USER_ID: ${{ vars.E2E_KOEMOJI_USER_ID }}
+      # モデルが取得できていないとき(シークレット未設定でスキップした実行など)は保存しない。同じキーの中身が、後から変わらなくなる。
+      - if: success() && github.event_name != 'pull_request_target' && steps.models.outputs.cache-hit != 'true' && hashFiles('e2e/.cache/models/**') != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: e2e/.cache/models
+          key: e2e-models-${{ hashFiles('app/src/main/java/koemoji/asr/Models.java') }}
+      - if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-out
+          path: e2e/out/
+          if-no-files-found: ignore
+      # 中断された実行がギルドに残した接続と投稿の掃除。ランナー自体が落ちると走らないので、run.sh の冒頭でも掃除する。
+      - if: always()
+        run: e2e/run.sh cleanup
+        env:
+          E2E_KOEMOJI_TOKEN: ${{ secrets.E2E_KOEMOJI_TOKEN }}
+          E2E_SPEAKER_TOKEN: ${{ secrets.E2E_SPEAKER_TOKEN }}
+          E2E_GUILD_ID: ${{ vars.E2E_GUILD_ID }}
+          E2E_VOICE_CHANNEL_ID: ${{ vars.E2E_VOICE_CHANNEL_ID }}
+          E2E_VOICE_CHANNEL_2_ID: ${{ vars.E2E_VOICE_CHANNEL_2_ID }}
+          E2E_TEXT_CHANNEL_ID: ${{ vars.E2E_TEXT_CHANNEL_ID }}
+          E2E_KOEMOJI_USER_ID: ${{ vars.E2E_KOEMOJI_USER_ID }}

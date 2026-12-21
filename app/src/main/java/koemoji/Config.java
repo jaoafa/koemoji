@@ -9,6 +9,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.ToIntBiFunction;
@@ -26,7 +27,11 @@ public record Config(
     String decodingMethod, Map<String, String> decodingMethodByEngine, int maxActivePaths,
     boolean sensevoiceItn, float normalizeSilenceDbfs, Map<String, Float> blankPenaltyByEngine,
     float minPeak, Map<String, Float> minAvgLogProbByEngine, int healthMaxQueueAgeSec, int queueStallWarnSec,
-    Map<String, Integer> partialMsByEngine, int jobStartWaitWarnSec, double agreementLowThreshold) {
+    Map<String, Integer> partialMsByEngine, int jobStartWaitWarnSec, double agreementLowThreshold,
+    Optional<E2eTarget> e2e) {
+
+  /** 実 Discord の E2E テストで、起動時に登録して参加する先。 */
+  public record E2eTarget(long guildId, long voiceChannelId, long textChannelId) {}
 
   public static final String DEFAULT_MESSAGE_FORMAT = "`{user}`: `{text}`";
   public static final String GREEDY_SEARCH = "greedy_search";
@@ -78,7 +83,21 @@ public record Config(
         nonNegative("QUEUE_STALL_WARN_SEC", i.applyAsInt("QUEUE_STALL_WARN_SEC", 300)),
         partialMsByEngine("ASR_PARTIAL_MS_BY_ENGINE", s.apply("ASR_PARTIAL_MS_BY_ENGINE", "")),
         nonNegative("JOB_START_WAIT_WARN_SEC", i.applyAsInt("JOB_START_WAIT_WARN_SEC", 5)),
-        agreementThreshold(s.apply("AGREEMENT_LOW_THRESHOLD", "0.5")));
+        agreementThreshold(s.apply("AGREEMENT_LOW_THRESHOLD", "0.5")),
+        e2eTarget(s));
+  }
+
+  /** E2E_MODE=true のときだけ有効になる。ID だけが紛れ込んでも、本番では有効にしない。 */
+  private static Optional<E2eTarget> e2eTarget(BiFunction<String, String, String> s) {
+    if (!strictBoolean("E2E_MODE", s.apply("E2E_MODE", "false"))) return Optional.empty();
+    return Optional.of(new E2eTarget(e2eId(s, "E2E_GUILD_ID"), e2eId(s, "E2E_VOICE_CHANNEL_ID"), e2eId(s, "E2E_TEXT_CHANNEL_ID")));
+  }
+
+  private static long e2eId(BiFunction<String, String, String> s, String key) {
+    String v = s.apply(key, "");
+    if (v.isBlank()) throw new IllegalArgumentException(key + " is required when E2E_MODE=true");
+    try { return Long.parseLong(v.trim()); }
+    catch (NumberFormatException e) { throw new NumberFormatException(key + " must be an integer"); }
   }
 
   /** 一致度は double で計算するので、float に丸めると境界の値が誤って低一致になる。 */

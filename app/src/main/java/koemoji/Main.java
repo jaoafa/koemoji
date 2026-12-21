@@ -45,6 +45,7 @@ public final class Main {
   static void validate(Config c) {
     if (!java.util.Set.of("all", "capture", "worker").contains(c.mode()))
       throw new IllegalStateException("MODE must be all, capture or worker: " + c.mode());
+    if (c.e2e().isPresent() && !c.capture()) throw new IllegalStateException("E2E_MODE requires MODE=all or MODE=capture");
     if (c.engines().isEmpty()) throw new IllegalStateException("ASR_ENGINES must name at least one engine");
     if (c.worker() && c.workerEngines().isEmpty()) throw new IllegalStateException("WORKER_ENGINES must name at least one worker (count >= 1)");
     if (c.maxUtteranceMs() <= 0) throw new IllegalStateException("MAX_UTTERANCE_MS must be positive: " + c.maxUtteranceMs());

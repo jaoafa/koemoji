@@ -93,6 +93,7 @@ public final class Bot extends ListenerAdapter {
     sched.scheduleWithFixedDelay(() -> guard(() -> handlers.values().forEach(Handler::tick)), 100, 100, TimeUnit.MILLISECONDS);
     sched.scheduleWithFixedDelay(() -> guard(transcripts::apply), 250, 250, TimeUnit.MILLISECONDS);
     rejoinAfterRestart();
+    c.e2e().ifPresent(this::startE2e);
     log.info("bot ready as {}", jda.getSelfUser().getName());
   }
 
@@ -121,17 +122,13 @@ public final class Bot extends ListenerAdapter {
           return;
         }
         var engine = e.getOption("engine");
-        if (engine == null) db.register(g.getIdLong(), channel.getIdLong());
-        else db.register(g.getIdLong(), engine.getAsString(), channel.getIdLong());
+        registerRoute(g, channel, engine == null ? null : engine.getAsString());
         String target = engine == null ? "the default destination" : "engine `" + engine.getAsString() + "`";
         e.reply("Registered " + target + " for <#" + channel.getId() + ">; the bot now joins voice channels automatically.").queue();
       }
       case "unregister" -> {
         var engine = e.getOption("engine");
-        if (engine == null) db.unregister(g.getIdLong());
-        else db.unregister(g.getIdLong(), engine.getAsString());
-        boolean active = db.hasRoutes(g.getIdLong());
-        if (!active) disconnect(g);
+        unregisterRoute(g, engine == null ? null : engine.getAsString());
         e.reply(engine == null ? "Unregistered all destinations." : "Unregistered engine `" + engine.getAsString() + "`.").queue();
       }
       case "join" -> {
@@ -155,6 +152,19 @@ public final class Bot extends ListenerAdapter {
       }
       default -> {}
     }
+  }
+
+  /** /register と E2E の起動時の登録が共有する。engine が null なら既定の投稿先。 */
+  private void registerRoute(Guild g, GuildMessageChannel channel, String engine) {
+    if (engine == null) db.register(g.getIdLong(), channel.getIdLong());
+    else db.register(g.getIdLong(), engine, channel.getIdLong());
+  }
+
+  /** /unregister と E2E の終了時の登録解除が共有する。投稿先が 1 つも残らなければ退出する。 */
+  private void unregisterRoute(Guild g, String engine) {
+    if (engine == null) db.unregister(g.getIdLong());
+    else db.unregister(g.getIdLong(), engine);
+    if (!db.hasRoutes(g.getIdLong())) disconnect(g);
   }
 
   static boolean canRegisterChannel(long guildId, long channelGuildId, boolean canView, boolean canSend) {
@@ -213,6 +223,37 @@ public final class Bot extends ListenerAdapter {
         log.warn("rejoin failed guild={}", g.getId(), ex);
       }
     }
+  }
+
+  /**
+   * 実 Discord の E2E テスト用。Bot だけのギルドには自動参加の経路が無いので、起動時に /register と同じ登録をして指定の VC へ参加する。
+   * 設定の不備は黙って進めず異常終了する。JDA とスケジューラのスレッドが JVM を生かし続けるので、例外ではなく exit で止める。
+   */
+  private void startE2e(Config.E2eTarget t) {
+    Guild g = jda.getGuildById(t.guildId());
+    var text = g == null ? null : g.getChannelById(GuildMessageChannel.class, t.textChannelId());
+    var voice = g == null ? null : g.getChannelById(AudioChannel.class, t.voiceChannelId());
+    if (text == null || voice == null) {
+      log.error("e2e: guild={} text channel={} or voice channel={} is not visible to the bot", t.guildId(), t.textChannelId(), t.voiceChannelId());
+      System.exit(1);
+    }
+    var self = g.getSelfMember();
+    if (!canRegisterChannel(g.getIdLong(), text.getGuild().getIdLong(),
+            self.hasPermission(text, Permission.VIEW_CHANNEL), self.hasPermission(text, Permission.MESSAGE_SEND))
+        || !self.hasPermission(voice, Permission.VOICE_CONNECT)) {
+      log.error("e2e: the bot lacks permissions on text channel={} or voice channel={}", t.textChannelId(), t.voiceChannelId());
+      System.exit(1);
+    }
+    registerRoute(g, text, null);
+    log.info("e2e: registered guild={} channel={}", g.getId(), text.getId());
+    log.info("e2e: joining voice channel={}", voice.getId());
+    connect(g, voice);
+    Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+      db.unregister(g.getIdLong());
+      log.info("e2e: unregistered guild={}", g.getId());
+      try { disconnect(g); }
+      catch (RuntimeException e) { log.warn("e2e: disconnect on shutdown failed", e); }  // 登録解除のログは run.sh が必須とするので、先に出す
+    }, "e2e-unregister"));
   }
 
   enum Move { NONE, JOIN, LEAVE }
