@@ -2,10 +2,17 @@ package koemoji.asr;
 
 import koemoji.Config;
 
+import java.io.FilterInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.URI;
 import java.nio.file.*;
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.time.Duration;
 import java.util.*;
 import org.apache.commons.compress.archivers.tar.TarArchiveEntry;
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream;
@@ -17,9 +24,14 @@ import org.slf4j.LoggerFactory;
 public final class Models {
   private static final Logger log = LoggerFactory.getLogger(Models.class);
   private static final String BASE = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/";
-  /** リリースのアーカイブ名がディレクトリ名と異なるエンジン。 */
-  private static final Map<String, String> ARCHIVE =
-      Map.of("sensevoice", "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17");
+  /** 読み取りのタイムアウトは 1 回の読み取りごとに効くので、データが流れている間は大きなアーカイブでも切れない。 */
+  static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(30);
+  static final Duration READ_TIMEOUT = Duration.ofSeconds(60);
+
+  /** 取得元とタイムアウトと、ハッシュを固定した対応表。テストが差し替える。 */
+  record Source(String base, Duration connect, Duration read, Map<String, ModelTable.Entry> table) {}
+
+  private static final Source DEFAULT = new Source(BASE, CONNECT_TIMEOUT, READ_TIMEOUT, ModelTable.ALL);
 
   private Models() {}
 
@@ -29,51 +41,90 @@ public final class Models {
   }
 
   public static void ensureCapture(Config c) {
-    try {
-      Files.createDirectories(c.modelsDir());
-      if (c.capture()) fetchFile(c.vadModel());
-    } catch (IOException e) {
-      throw new IllegalStateException("model download failed: " + e.getMessage(), e);
-    }
+    ensureCapture(c, DEFAULT);
   }
 
   public static void ensureWorkers(Config c) {
+    ensureWorkers(c, DEFAULT);
+  }
+
+  static void ensureCapture(Config c, Source src) {
     try {
       Files.createDirectories(c.modelsDir());
-      if (c.worker()) for (String engine : new TreeSet<>(c.workerEngines())) fetchArchive(c, engine);
+      if (c.capture()) fetchFile(c.vadModel(), src);
     } catch (IOException e) {
       throw new IllegalStateException("model download failed: " + e.getMessage(), e);
     }
   }
 
-  private static void fetchFile(Path target) throws IOException {
-    if (Files.exists(target)) return;
-    log.info("downloading {}", target.getFileName());
-    Files.createDirectories(target.toAbsolutePath().getParent());
-    Path tmp = target.resolveSibling(target.getFileName() + ".part");
-    try (InputStream in = URI.create(BASE + target.getFileName()).toURL().openStream()) {
-      Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
+  static void ensureWorkers(Config c, Source src) {
+    try {
+      Files.createDirectories(c.modelsDir());
+      if (c.worker()) for (String engine : new TreeSet<>(c.workerEngines())) fetchArchive(c, engine, src);
+    } catch (IOException e) {
+      throw new IllegalStateException("model download failed: " + e.getMessage(), e);
     }
-    Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
   }
 
-  private static void fetchArchive(Config c, String engine) throws IOException {
-    String dir = SherpaEngine.DIRS.get(engine);
-    if (dir == null) return;  // クラウドのエンジンにダウンロードするモデルはない
-    Path target = c.modelsDir().resolve(dir);
+  private static void fetchFile(Path target, Source src) throws IOException {
+    if (Files.exists(target)) return;
+    String name = target.getFileName().toString();
+    ModelTable.Entry pinned = src.table().get(ModelTable.VAD);
+    if (pinned == null || !pinned.archive().equals(name)) throw new IOException("unknown model file " + name + ": no pinned sha256");
+    log.info("downloading {}", name);
+    Files.createDirectories(target.toAbsolutePath().getParent());
+    Path tmp = target.resolveSibling(name + ".part");
+    try {
+      download(src, name, pinned.sha256(), in -> Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING));
+      Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
+    } catch (IOException | RuntimeException ex) {
+      try { Files.deleteIfExists(tmp); } catch (IOException cleanup) { ex.addSuppressed(cleanup); }
+      throw ex;
+    }
+  }
+
+  private static void fetchArchive(Config c, String engine, Source src) throws IOException {
+    ModelTable.Entry pinned = src.table().get(engine);
+    if (pinned == null) return;  // クラウドのエンジンにダウンロードするモデルはない
+    Path target = c.modelsDir().resolve(pinned.dir());
     if (Files.isDirectory(target)) return;
-    String archive = ARCHIVE.getOrDefault(engine, dir);
-    log.info("downloading model {} ({})", engine, archive);
-    // 展開先の隣で展開し、最後に名前を変える。ダウンロードが中断しても、中途半端なキャッシュが残らない。
-    Path tmp = c.modelsDir().resolve(dir + ".part");
+    log.info("downloading model {} ({})", engine, pinned.archive());
+    // 展開先の隣で展開し、検証が済んでから名前を変える。ダウンロードが中断しても、検証に失敗しても、中途半端なキャッシュが残らない。
+    Path tmp = c.modelsDir().resolve(pinned.dir() + ".part");
     deleteTree(tmp);
-    try (InputStream in = URI.create(BASE + archive + ".tar.bz2").toURL().openStream()) {
-      extract(in, tmp);
+    try {
+      download(src, pinned.archive() + ".tar.bz2", pinned.sha256(), in -> extract(in, tmp));
+      Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
     } catch (IOException | RuntimeException ex) {
       try { deleteTree(tmp); } catch (IOException cleanup) { ex.addSuppressed(cleanup); }
       throw ex;
     }
-    Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
+  }
+
+  private interface Sink { void accept(InputStream in) throws IOException; }
+
+  /** name を取得して sink へ渡し、全体の SHA-256 が expected と一致しなければ失敗する。タイムアウトと途中切断も IOException になる。 */
+  private static void download(Source src, String name, String expected, Sink sink) throws IOException {
+    String url = src.base() + name;
+    HttpURLConnection conn = (HttpURLConnection) URI.create(url).toURL().openConnection();
+    conn.setConnectTimeout((int) src.connect().toMillis());
+    conn.setReadTimeout((int) src.read().toMillis());
+    try {
+      int status = conn.getResponseCode();
+      if (status != HttpURLConnection.HTTP_OK) throw new IOException("unexpected HTTP status " + status + " for " + url);
+      MessageDigest sha256 = MessageDigest.getInstance("SHA-256");
+      try (var in = new DigestInputStream(conn.getInputStream(), sha256)) {
+        // sink が閉じても、末尾まで読んでハッシュを確定させたいので、close を無効にした InputStream を渡す。
+        sink.accept(new FilterInputStream(in) { @Override public void close() {} });
+        in.transferTo(OutputStream.nullOutputStream());
+      }
+      String actual = HexFormat.of().formatHex(sha256.digest());
+      if (!actual.equals(expected)) throw new IOException("sha256 mismatch for " + name + ": expected " + expected + ", actual " + actual);
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException(e);
+    } finally {
+      conn.disconnect();
+    }
   }
 
   /** .tar.bz2 を dest へ展開する。アーカイブ直下の唯一のディレクトリは取り除く。 */
