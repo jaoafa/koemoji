@@ -433,9 +433,33 @@ class StuckTransactionTests(unittest.TestCase):
         def fail(_):
             raise UpdateError("rejected", status=401)
 
+        cancelled = []
         self.updater._drain = fail
+        self.updater._cancel_drain = cancelled.append
         self.assertFalse(self.resume("DRAINING_CAPTURE"))
         self.assertIsNone(self.updater.journal.read())
+        self.assertEqual(1, len(cancelled))
+
+    def test_journal_without_downloaded_models_downloads_them_before_recreating(self):
+        for phase in ("DRAINING_CAPTURE", "DRAINING_WORKERS", "RECREATING"):
+            with self.subTest(phase=phase):
+                self.events.clear()
+                transaction = {
+                    "id": "test", "release": "v2.0.0", "image": DEFAULT_IMAGE,
+                    "services": [Service("koemoji", "all", DEFAULT_IMAGE, 8080).__dict__],
+                    "previous": {}, "target": {"image_id": "target-id"}, "phase": phase,
+                }
+                self.assertTrue(self.updater.resume(transaction))
+                self.assertLess(self.events.index("download_models"), self.events.index("kill"))
+
+    def test_download_failure_at_recreating_still_starts_the_release(self):
+        self.broken = {"download_models"}
+        self.assertTrue(self.resume("RECREATING"))
+        self.assertIn("up", self.events)
+
+    def test_pending_rollback_after_a_check_is_retried_within_a_minute(self):
+        self.updater.check = lambda: self.updater.journal.write({"phase": "ROLLBACK"})
+        self.assertEqual(60, self.updater.cycle())
 
     def test_start_failure_rolls_back_and_records_the_release(self):
         up_results = iter((UpdateError("up failed"), None))

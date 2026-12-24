@@ -324,6 +324,7 @@ class Updater:
     def resume(self, transaction: dict[str, Any]) -> bool:
         services = [Service(**service) for service in transaction["services"]]
         try:
+            self._download_missed(transaction, services)
             while True:
                 phase = transaction["phase"]
                 if phase == "PULLING":
@@ -379,6 +380,11 @@ class Updater:
             if phase in {"PULLING", "DRAINING_CAPTURE", "DRAINING_WORKERS"}:
                 # コンテナはまだ変えていないので破棄し、次の確認で最新のリリースから始め直す
                 self.journal.clear()
+                if phase != "PULLING":
+                    try:
+                        self._cancel_drain(services)
+                    except UpdateError:
+                        LOG.exception("Could not cancel the drain; recording resumes when the lease expires")
             elif phase in {"ROLLBACK", "ROLLBACK_HEALTHCHECK"}:
                 self._supersede(transaction, services)
             return False
@@ -390,7 +396,24 @@ class Updater:
         if target["version"] != transaction["release"]:
             raise UpdateError("Pulled latest image version does not match the latest GitHub release")
         self.compose.download_models(services)
+        transaction["models_ready"] = True
         transaction["target"] = target
+
+    def _download_missed(self, transaction: dict[str, Any], services: list[Service]) -> None:
+        """モデルを取得せずに PULLING を終えた古い updater の journal は、ここで取得する。"""
+        phase = transaction["phase"]
+        if transaction.get("models_ready") or phase not in {"DRAINING_CAPTURE", "DRAINING_WORKERS", "RECREATING"}:
+            return
+        try:
+            self.compose.download_models(services)
+        except UpdateError:
+            if phase != "RECREATING":
+                raise
+            # サービスが止まっているかもしれないので、取得できなくても起動へ進む
+            LOG.exception("Model download failed; starting release %s anyway", transaction["release"])
+            return
+        transaction["models_ready"] = True
+        self.journal.write(transaction)
 
     def _supersede(self, transaction: dict[str, Any], services: list[Service]) -> None:
         """ロールバックできない間に新しいリリースが出たら、戻し先を引き継いでそれを適用する。"""
@@ -413,7 +436,7 @@ class Updater:
                 self.resume(transaction)
                 return 60
             self.check()
-            return 600
+            return 60 if self.journal.read() else 600
         except Exception:
             LOG.exception("Update cycle failed")
             return 60
