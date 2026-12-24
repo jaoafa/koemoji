@@ -27,6 +27,8 @@ python3 -m unittest discover -s updater/tests   # updater のテスト
 
 コンテナは意図的に root で動かしています。rootless Docker では、非 root ユーザーがバインドマウントした `./data` に書き込めないためです。
 
+通常のテストが実モデルで通すエンジンは一部だけです。sherpa-onnx やモデルの版を上げるときは、`ALL_MODEL_TESTS=1 mvn -B verify` で残りのエンジンも確かめます(モデルは合計で数 GB あります)。
+
 ## E2E 専用の環境変数
 
 `E2E_MODE`、`E2E_GUILD_ID`、`E2E_VOICE_CHANNEL_ID`、`E2E_ENGINE_CHANNELS` は、E2E テスト専用です。`E2E_MODE=true` のときだけ、起動時に登録と参加をします。通常の運用では設定しません。ID だけを設定しても、`E2E_MODE` が `true` でなければ有効になりません。
