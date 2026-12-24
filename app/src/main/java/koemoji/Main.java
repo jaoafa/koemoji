@@ -72,6 +72,8 @@ public final class Main {
     });
     Bot bot = started.bot();
     if (bot != null) Runtime.getRuntime().addShutdownHook(new Thread(bot::stop, "shutdown"));
+    Worker worker = started.worker();
+    if (worker != null) Runtime.getRuntime().addShutdownHook(new Thread(() -> worker.shutdown(c, db), "worker-shutdown"));
     if (c.healthPort() > 0) new Ops(c, db, () -> bot != null && bot.connected(), new UpdateDrain(db, bot, started.worker()));
   }
 
@@ -114,6 +116,9 @@ public final class Main {
       throw new IllegalStateException("VAD_THRESHOLD must be a finite number in [0, 1]: " + c.vadThreshold());
     requirePositive("PARTIAL_INTERVAL_MS", c.partialMs());
     requirePositive("ASR_THREADS", c.asrThreads());
+    requirePositive("AUDIO_TTL_MIN", c.audioTtlMin());
+    requirePositive("FAILED_AUDIO_TTL_MIN", c.failedAudioTtlMin());
+    requireNotNegative("RETRY_BACKOFF_MS", c.retryBackoffMs());
     requireNotNegative("RETRY_MAX", c.retryMax());
     requireNotNegative("VAD_START_MS", c.vadStartMs());
     requireNotNegative("MIN_UTTERANCE_MS", c.minUtteranceMs());

@@ -9,6 +9,8 @@ import java.util.concurrent.TimeUnit;
 
 /** 外部 updater がプロセスを置き換える前に、アプリケーション内の処理を drain する。 */
 public final class UpdateDrain {
+  private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(UpdateDrain.class);
+
   public enum Phase { RUNNING, DRAINING, READY, FAILED }
 
   public record Status(Phase phase, long pendingJobs, long unappliedResults, long transcriptInflight,
@@ -70,6 +72,15 @@ public final class UpdateDrain {
   }
 
   private void run() {
+    try {
+      awaitReady();
+    } catch (RuntimeException e) {  // DRAINING のまま残すと、録音が止まったままになる
+      log.warn("drain failed; resuming", e);
+      cancel();
+    }
+  }
+
+  private void awaitReady() {
     while (phase.get() == Phase.DRAINING) {
       if ((System.nanoTime() - drainStartedAt) / 1_000_000 >= maxDrainMs) {
         cancel();
