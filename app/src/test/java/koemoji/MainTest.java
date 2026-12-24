@@ -31,8 +31,12 @@ class MainTest {
   }
 
   @Test void validateRejectsTtlAndBackoffThatWouldDeleteOrRetryImmediately() throws Exception {
-    for (var bad : Map.of("AUDIO_TTL_MIN", "0", "FAILED_AUDIO_TTL_MIN", "-1", "RETRY_BACKOFF_MS", "-1").entrySet())
+    for (var bad : Map.of("AUDIO_TTL_MIN", "-1", "FAILED_AUDIO_TTL_MIN", "0", "RETRY_BACKOFF_MS", "-1").entrySet())
       assertThrows(IllegalStateException.class, () -> Main.validate(config(Map.of(bad.getKey(), bad.getValue()))), bad.getKey());
+  }
+
+  @Test void validateAcceptsDeletingAudioAsSoonAsItIsRecognized() {
+    assertDoesNotThrow(() -> Main.validate(config(Map.of("AUDIO_TTL_MIN", "0"))));
   }
 
   @Test void validateRejectsUnknownEnginesAndEnginesWithoutWorker() throws Exception {

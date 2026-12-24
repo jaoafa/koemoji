@@ -67,6 +67,19 @@ class ModelsTest {
     assertEquals("stub", Files.readString(dir.resolve("silero_vad.onnx")));
   }
 
+  @Test void aReadOnlyCacheWithoutAVersionRecordIsStillUsed() throws Exception {
+    Path dir = koemoji.TestDirs.create("cwm");
+    Files.createDirectories(dir.resolve("sensevoice"));
+    Files.writeString(dir.resolve("silero_vad.onnx"), "stub");
+    var env = Map.of("MODELS_DIR", dir.toString(), "VAD_MODEL", dir.resolve("silero_vad.onnx").toString(), "ASR_ENGINES", "sensevoice");
+    Files.setPosixFilePermissions(dir, java.nio.file.attribute.PosixFilePermissions.fromString("r-x------"));
+    try {
+      assertDoesNotThrow(() -> Models.ensure(Config.of(env::get)));
+    } finally {
+      Files.setPosixFilePermissions(dir, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
+    }
+  }
+
   @Test void workerOnlyModeSkipsTheVadModel() throws Exception {
     Path dir = koemoji.TestDirs.create("cwm");
     Files.createDirectories(dir.resolve("sensevoice"));

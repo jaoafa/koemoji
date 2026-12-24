@@ -125,12 +125,18 @@ public final class Models {
     }
   }
 
-  /** 取得済みのキャッシュが対応表の版かを返す。 */
+  /** 取得済みのキャッシュが対応表の版かを返す。記録のないキャッシュが記録開始時の版なら、記録を書いて true を返す。 */
   private static boolean cached(Path marker, ModelTable.Entry pinned) throws IOException {
     try {
       if (Files.exists(marker)) return Files.readString(marker).strip().equals(pinned.sha256());
       if (!UNRECORDED.contains(pinned.sha256())) return false;
-      Files.writeString(marker, pinned.sha256());
+      try {
+        Files.writeString(marker, pinned.sha256());
+      } catch (NoSuchFileException e) {
+        throw e;
+      } catch (IOException e) {  // 読み取り専用のキャッシュは、記録なしのまま使う
+        log.warn("cannot record the model version at {}", marker, e);
+      }
       return true;
     } catch (NoSuchFileException e) {
       return false;  // 別のプロセスが、古いキャッシュを退避している

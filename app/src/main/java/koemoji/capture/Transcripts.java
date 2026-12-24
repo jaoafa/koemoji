@@ -92,7 +92,10 @@ final class Transcripts {
     this.c = c; this.db = db; this.channels = channels; this.clock = clock;
   }
 
-  long inflightCount() { return displayGroups.values().stream().filter(group -> group.inflight).count(); }
+  long inflightCount() {
+    return java.util.stream.Stream.concat(displayGroups.values().stream(), retrying.stream()).distinct()
+        .filter(group -> group.busy() || group.deletePending).count();
+  }
 
   /** 発話の最初のジョブを登録する前に、投稿先の設定を控える。 */
   void register(String utteranceId, long guildId, long userId, long startedAtMs, String userName) {
@@ -137,7 +140,7 @@ final class Transcripts {
     for (Group group : retrying) {
       if (group.inflight || now < group.retryAt) continue;
       retrying.remove(group);
-      group.retry.run();
+      if (group.retry != null) group.retry.run();
     }
     displayGroups.forEach((key, group) -> {
       if (group.activeUtteranceId != null && !group.busy() && !group.deletePending
@@ -245,14 +248,18 @@ final class Transcripts {
   private void showStable(Utt u, String engine, Group group) {
     Long channelId = u.routes.get(engine);
     MessageChannel ch = channelId == null ? null : channels.apply(channelId);
-    if (ch == null) return;
+    group.retry = null;
+    if (ch == null) {  // 書き直せないので諦める。やり直し待ちのままにすると、後続の発話を止め続ける
+      group.failures = 0;
+      return;
+    }
     boolean defaultFormat = c.messageFormat().equals(Config.DEFAULT_MESSAGE_FORMAT);
     String user = escapeText(defaultFormat, u.name);
     String text = escapeText(defaultFormat, group.stableText);
     boolean sharesDestination = u.routes.values().stream().filter(channelId::equals).count() > 1;
     String body = renderMessage(engine, user, text, sharesDestination, group, defaultFormat);
-    group.retry = null;
     group.inflight = true;
+    retrying.add(group);  // 分割で displayGroups から外れたグループも、drain が待てるようにする
     Consumer<Throwable> failed = err -> {
       log.warn("cannot restore final transcript for guild {}, engine {}, channel {}", u.guildId, engine, channelId, err);
       if (isUnknownMessage(err)) group.messageId = null;
@@ -289,7 +296,6 @@ final class Transcripts {
       return;
     }
     MessageChannel ch = channels.apply(key.channelId());
-    if (ch == null) return;
     Long messageId = group.messageId;
     group.inflight = true;
     Runnable gone = () -> {
@@ -308,6 +314,7 @@ final class Transcripts {
       group.inflight = false;
     };
     try {
+      if (ch == null) throw new IllegalStateException("channel is not available: " + key.channelId());
       ch.deleteMessageById(messageId).queue(x -> gone.run(), failed);
     } catch (RuntimeException ex) {
       failed.accept(ex);
@@ -596,6 +603,7 @@ final class Transcripts {
   private void deliver(String id, Utt u, String engine, Group group, long channelId, MessageChannel ch, String body, boolean fin) {
     group.retry = null;
     group.inflight = true;
+    boolean unsaved = !id.equals(group.shownPartialId);  // 同じ発話の暫定表示の編集では、保存する内容が変わらない
     group.shownPartialId = fin ? null : id;
     Runnable finished = () -> {
       group.failures = 0;
@@ -612,7 +620,7 @@ final class Transcripts {
             },
             err -> deliveryFailed(id, u, engine, group, channelId, ch, body, fin, err));
       } else {
-        if (!fin) persist(id, () -> db.saveMessage(id, engine, group.messageId, group.stableText));
+        if (!fin && unsaved) persist(id, () -> db.saveMessage(id, engine, group.messageId, group.stableText));
         ch.editMessageById(group.messageId, body).setAllowedMentions(List.of()).queue(
             x -> finished.run(), err -> deliveryFailed(id, u, engine, group, channelId, ch, body, fin, err));
       }

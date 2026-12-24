@@ -46,6 +46,7 @@ public final class Bot extends ListenerAdapter {
   private volatile boolean draining;
   /** drain を始めた時点で、人間のいない VC にいたギルド(/join や E2E)。解除後も、そのまま残す。 */
   private final Set<Long> unattended = ConcurrentHashMap.newKeySet();
+  private final Set<Long> left = ConcurrentHashMap.newKeySet();  // /leave したサーバー
   long flushTimeoutMs = 30_000;
   private volatile Long e2eGuildId;
 
@@ -118,7 +119,7 @@ public final class Bot extends ListenerAdapter {
     log.info("bot ready as {}", jda.getSelfUser().getName());
   }
 
-  /** ログイン後に始める定期処理と、再起動前の参加先への復帰。 */
+  /** ログイン後に始める定期処理と、今の入室状況に合わせた VC への参加。 */
   void startBackgroundWork() {
     sched.scheduleWithFixedDelay(() -> guard(this::tickHandlers), 100, 100, TimeUnit.MILLISECONDS);
     sched.scheduleWithFixedDelay(() -> guard(transcripts::apply), 250, 250, TimeUnit.MILLISECONDS);
@@ -188,6 +189,7 @@ public final class Bot extends ListenerAdapter {
       }
       case "leave" -> {
         if (!g.getAudioManager().isConnected()) { refuse(e, "Not in a voice channel."); return; }
+        left.add(g.getIdLong());
         disconnect(g);
         e.getHook().sendMessage("Left.").queue();
       }
@@ -220,6 +222,7 @@ public final class Bot extends ListenerAdapter {
   }
 
   private void connect(Guild g, AudioChannel ch) {
+    left.remove(g.getIdLong());
     if (!db.hasRoutes(g.getIdLong())) return;
     Handler h = handlers.computeIfAbsent(g.getIdLong(), id -> new Handler(g));
     g.getAudioManager().setReceivingHandler(h);
@@ -267,6 +270,7 @@ public final class Bot extends ListenerAdapter {
         if (!db.hasRoutes(g.getIdLong())) continue;
         var cur = g.getAudioManager().getConnectedChannel();
         if (cur != null && unattended.contains(g.getIdLong())) continue;
+        if (cur == null && left.contains(g.getIdLong())) continue;
         var channels = new ArrayList<AudioChannel>(g.getVoiceChannels());
         channels.addAll(g.getStageChannels());
         var candidates = channels.stream().map(ch -> new Candidate(ch.getIdLong(), humans(ch), isAfk(ch))).toList();

@@ -785,4 +785,51 @@ class TranscriptsTest {
     assertEquals(List.of("send:[a] `bob`: `one`", "send:[b] `bob`: `two`"), calls);
     assertEquals(List.of(), db.routesOfUtterance("u1"));
   }
+
+  @Test void aRewriteThatLosesItsChannelIsWaitedForAndThenDoesNotBlockLaterUtterances() {
+    t.register("u1", 1, 42, System.currentTimeMillis(), "bob");
+    resultFor("u1", "a", 1, true, "one");
+    t.register("u2", 1, 42, System.currentTimeMillis(), "bob");
+    resultFor("u2", "a", 1, false, "two");
+    destinations.put(CHANNEL, channel(CHANNEL, true));
+    failedFinal("u2", 2);
+    assertEquals(1, t.inflightCount());
+
+    destinations.remove(CHANNEL);
+    tickAfter(60_000);
+    assertEquals(0, t.inflightCount());
+
+    destinations.put(CHANNEL, channel());
+    t.register("u3", 1, 42, System.currentTimeMillis(), "bob");
+    resultFor("u3", "a", 1, true, "three");
+
+    assertEquals("edit:1000:`bob`: `one、three`", calls.getLast());
+    assertEquals(0, db.unappliedResultCount());
+  }
+
+  @Test void aDeleteWhoseChannelStaysUnavailableIsGivenUp() {
+    stuckPartial("u1", "first");
+    destinations.put(CHANNEL, channel(CHANNEL, true));
+    failedFinal("u1", 2);
+    assertEquals(1, t.inflightCount());
+    destinations.remove(CHANNEL);
+    for (int i = 0; i < 20; i++) tickAfter(60_000);
+
+    assertEquals(0, t.inflightCount());
+  }
+
+  @Test void repeatedPartialsOfOneUtteranceSaveTheMessageOnce() throws Exception {
+    try (var c = DriverManager.getConnection("jdbc:sqlite:" + queueDb); var st = c.createStatement()) {
+      st.execute("CREATE TABLE saves(n INTEGER)");
+      st.execute("CREATE TRIGGER count_saves AFTER UPDATE OF message_id ON utterance_routes BEGIN INSERT INTO saves VALUES(1); END");
+    }
+    result("a", 1, false, "one");
+    result("a", 2, false, "one two");
+    result("a", 3, false, "one two three");
+
+    try (var c = DriverManager.getConnection("jdbc:sqlite:" + queueDb); var st = c.createStatement();
+         var r = st.executeQuery("SELECT COUNT(*) FROM saves")) {
+      assertEquals(1, r.getInt(1));
+    }
+  }
 }

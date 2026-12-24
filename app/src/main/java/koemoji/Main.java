@@ -119,7 +119,7 @@ public final class Main {
       throw new IllegalStateException("VAD_THRESHOLD must be a finite number in [0, 1]: " + c.vadThreshold());
     requirePositive("PARTIAL_INTERVAL_MS", c.partialMs());
     requirePositive("ASR_THREADS", c.asrThreads());
-    requirePositive("AUDIO_TTL_MIN", c.audioTtlMin());
+    requireNotNegative("AUDIO_TTL_MIN", c.audioTtlMin());
     requirePositive("FAILED_AUDIO_TTL_MIN", c.failedAudioTtlMin());
     requireNotNegative("RETRY_BACKOFF_MS", c.retryBackoffMs());
     requireNotNegative("RETRY_MAX", c.retryMax());

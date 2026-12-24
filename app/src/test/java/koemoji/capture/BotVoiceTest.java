@@ -298,6 +298,26 @@ class BotVoiceTest {
     }
   }
 
+  @Test void resumingADrainDoesNotRejoinAChannelLeftByCommand() throws Exception {
+    move(person(1, false), 10L);
+    var hook = fake(net.dv8tion.jda.api.interactions.InteractionHook.class, (m, a) -> m.equals("sendMessage")
+        ? action(net.dv8tion.jda.api.requests.restaction.WebhookMessageCreateAction.class, true, () -> {}) : null);
+    var interaction = fake(net.dv8tion.jda.api.interactions.commands.SlashCommandInteraction.class, (m, a) -> switch (m) {
+      case "getGuild" -> guild;
+      case "getName" -> "leave";
+      case "getHook" -> hook;
+      case "deferReply" -> action(net.dv8tion.jda.api.requests.restaction.interactions.ReplyCallbackAction.class, true, () -> {});
+      default -> null;
+    });
+    bot.onSlashCommandInteraction(new net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent(bot.jda, 0, interaction));
+    bot.beginDrain();
+    bot.resumeDrain();
+
+    bot.syncVoiceChannels();
+
+    assertEquals(List.of("connect:10", "disconnect"), calls);
+  }
+
   @Test void slashCommandsAreDeferredAndTheReasonIsSentEvenIfTheDeferredReplyCannotBeDeleted() {
     var steps = new ArrayList<String>();
     var hook = fake(net.dv8tion.jda.api.interactions.InteractionHook.class, (m, a) -> switch (m) {

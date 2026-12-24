@@ -94,7 +94,7 @@ public final class Db {
         CREATE TABLE IF NOT EXISTS utterance_quality(
           utterance_id TEXT PRIMARY KEY, agreement REAL NOT NULL, low_agreement INTEGER NOT NULL,
           engines INTEGER NOT NULL, computed_at INTEGER NOT NULL)""");
-    // 投稿が済んでいない (発話, エンジン) の投稿先。再起動をまたいで結果を投稿するために持つ
+    // 投稿が済んでいない発話の、エンジンごとの投稿先。再起動をまたいで結果を投稿するために持つ
     s.execute("""
         CREATE TABLE IF NOT EXISTS utterance_routes(
           utterance_id TEXT NOT NULL, engine TEXT NOT NULL, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,

@@ -16,6 +16,7 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
@@ -62,6 +63,7 @@ public final class UserPipeline implements Closeable {
   OutputStream out;
   private long bytes;
   private int rev;
+  private AtomicBoolean registered;
   private long lastAudioMs;
   private static final class Partial {
     long at;
@@ -188,6 +190,7 @@ public final class UserPipeline implements Closeable {
     catch (IOException e) { log.warn("cannot create {}; dropping this utterance", p, e); return false; }
     utt = id; path = p; utteranceStartedAtMs = clock.getAsLong();
     bytes = 0; rev = 0; silenceRun = 0; speechRun = 0; driftMs = 0;
+    registered = new AtomicBoolean();
     partials.clear();
     return true;
   }
@@ -244,9 +247,13 @@ public final class UserPipeline implements Closeable {
     String id = utt, file = path.toString();
     long length = bytes, startedAtMs = utteranceStartedAtMs;
     int revision = ++rev;
+    AtomicBoolean done = registered;
     return CompletableFuture.supplyAsync(() -> {
       try {
-        if (revision == 1) onUtterance.accept(id, startedAtMs);  // 最初のジョブを登録する直前に 1 回だけ、発話を通知する
+        if (!done.get()) {  // ジョブより先に発話を通知する。失敗したら次のリビジョンでやり直す
+          onUtterance.accept(id, startedAtMs);
+          done.set(true);
+        }
         db.enqueueAll(id, revision, fin, file, length, engines, userId);
         return true;
       } catch (RuntimeException e) {
