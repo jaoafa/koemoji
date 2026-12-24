@@ -19,7 +19,7 @@ class DbTest {
   Path queueDb;
 
   @BeforeEach void setUp() throws Exception {
-    var tmp = Files.createTempDirectory("cwdb");
+    var tmp = koemoji.TestDirs.create("cwdb");
     queueDb = tmp.resolve("q.db");
     var env = Map.of("AUDIO_DIR", tmp.resolve("audio").toString(), "QUEUE_DB", queueDb.toString());
     cfg = Config.of(env::get);
@@ -43,14 +43,28 @@ class DbTest {
     }
   }
 
+  /** 最初の BUSY が記録された時点(再試行の前)でロックを放す。時間に頼らないので、高負荷でも結果が変わらない。 */
+  private void withLockReleasedAtFirstBusy(Runnable operation) throws Exception {
+    var logger = (ch.qos.logback.classic.Logger) org.slf4j.LoggerFactory.getLogger(Db.class);
+    var released = new java.util.concurrent.atomic.AtomicBoolean();
+    try (var h = holdWriteLock()) {
+      var appender = new ch.qos.logback.core.AppenderBase<ILoggingEvent>() {
+        @Override protected void append(ILoggingEvent event) {
+          if (!event.getFormattedMessage().contains("hit SQLITE_BUSY") || !released.compareAndSet(false, true)) return;
+          try { release(h); } catch (Exception e) { throw new IllegalStateException(e); }
+        }
+      };
+      appender.start();
+      logger.addAppender(appender);
+      try { operation.run(); }
+      finally { logger.detachAppender(appender); }
+    }
+    assertTrue(released.get(), "the operation never hit SQLITE_BUSY");
+  }
+
   @Test void enqueueSucceedsWhenLockIsReleasedBeforeTheRetry() throws Exception {
     var busy = new Db(cfg, 300);
-    try (var h = holdWriteLock()) {
-      var f = java.util.concurrent.CompletableFuture.runAsync(() -> busy.enqueue("u1", 1, true, "/x/u1", 100, "e"));
-      Thread.sleep(400);
-      release(h);
-      f.get(5, java.util.concurrent.TimeUnit.SECONDS);
-    }
+    withLockReleasedAtFirstBusy(() -> busy.enqueue("u1", 1, true, "/x/u1", 100, "e"));
     assertEquals(1L, busy.counts().get("e|queued"));
   }
 
@@ -58,12 +72,7 @@ class DbTest {
     var busy = new Db(cfg, 300);
     busy.enqueue("u1", 1, true, "/x/u1", 100, "e");
     busy.claim("w", "e");
-    try (var h = holdWriteLock()) {
-      var f = java.util.concurrent.CompletableFuture.runAsync(() -> busy.complete(1, "w", "こんにちは"));
-      Thread.sleep(400);
-      release(h);
-      f.get(5, java.util.concurrent.TimeUnit.SECONDS);
-    }
+    withLockReleasedAtFirstBusy(() -> busy.complete(1, "w", "こんにちは"));
     assertEquals(1L, busy.counts().get("e|completed"));
     assertEquals("こんにちは", busy.pollDone().get(0).text());
   }
@@ -118,12 +127,7 @@ class DbTest {
   }
 
   private void failWhileLockIsHeldThenReleased(Db busy, Db.Job job, int retryMax) throws Exception {
-    try (var h = holdWriteLock()) {
-      var f = java.util.concurrent.CompletableFuture.runAsync(() -> busy.fail(job, "w", "boom", retryMax, 0));
-      Thread.sleep(400);
-      release(h);
-      f.get(5, java.util.concurrent.TimeUnit.SECONDS);
-    }
+    withLockReleasedAtFirstBusy(() -> busy.fail(job, "w", "boom", retryMax, 0));
   }
 
   @Test void claimOnEmptyQueueDoesNotTakeTheWriteLock() throws Exception {
@@ -385,7 +389,7 @@ class DbTest {
   }
 
   @Test void oldGuildRegistrationsMigrateOnceAndDoNotOverwriteNewRoutes() throws Exception {
-    var tmp = Files.createTempDirectory("cwdb-migration");
+    var tmp = koemoji.TestDirs.create("cwdb-migration");
     Path file = tmp.resolve("q.db");
     try (var c = DriverManager.getConnection("jdbc:sqlite:" + file);
          var s = c.createStatement()) {
@@ -621,5 +625,57 @@ class DbTest {
     reopened.enqueue("u1", 1, true, "/x/u1", 100, "e", 7L);
     new Db(cfg);
     assertEquals(java.util.List.of("u1=7"), userIds());
+  }
+
+  @Test void enqueueAllRegistersNoEngineWhenOneInsertFails() throws Exception {
+    try (var c = DriverManager.getConnection("jdbc:sqlite:" + queueDb); var st = c.createStatement()) {
+      st.execute("CREATE TRIGGER reject_b BEFORE INSERT ON jobs WHEN NEW.engine='b' BEGIN SELECT RAISE(ABORT, 'test failure'); END");
+    }
+    assertThrows(IllegalStateException.class, () -> db.enqueueAll("u1", 1, true, "/x/u1", 100, java.util.List.of("a", "b"), null));
+    assertEquals(0, db.pendingJobCount());
+  }
+
+  @Test void onlyTheOwnersProcessingJobsAreReleasedWithoutCountingAsARetry() {
+    db.enqueue("u1", 1, true, "/x/u1", 100, "e");
+    db.enqueue("u2", 1, true, "/x/u2", 100, "e");
+    db.claim("host-1-0", "e");
+    db.claim("host-12-0", "e");
+
+    assertEquals(1, db.requeueOwned("host-1-"));
+
+    var released = db.claim("w", "e").get();
+    assertEquals("u1", released.utteranceId());
+    assertEquals(0, released.retryCount());
+    assertTrue(db.claim("w", "e").isEmpty());
+  }
+
+  @Test void migratingAnOlderDatabaseWaitsForAnotherWritersLock() throws Exception {
+    try (var c = DriverManager.getConnection("jdbc:sqlite:" + queueDb); var st = c.createStatement()) {
+      st.execute("ALTER TABLE jobs DROP COLUMN user_id");
+      st.execute("DELETE FROM schema_migrations WHERE name='jobs_user_id_v1'");
+      st.execute("BEGIN IMMEDIATE");
+      var start = java.util.concurrent.CompletableFuture.runAsync(() -> new Db(cfg));
+      Thread.sleep(2_000);
+      st.execute("COMMIT");
+      start.get(20, java.util.concurrent.TimeUnit.SECONDS);
+    }
+  }
+
+  @Test void concurrentStartupCreatesANewDatabase() throws Exception {
+    for (int round = 0; round < 300; round++) {  // 競合は確率的なので、回数で再現させる
+      var dir = queueDb.resolveSibling("new" + round);
+      startConcurrently(Config.of(Map.of("QUEUE_DB", dir.resolve("q.db").toString(), "AUDIO_DIR", dir.resolve("audio").toString())::get));
+    }
+  }
+
+  private static void startConcurrently(Config config) throws Exception {
+    var go = new java.util.concurrent.CountDownLatch(1);
+    var failures = new java.util.concurrent.ConcurrentLinkedQueue<Throwable>();
+    var threads = java.util.stream.IntStream.range(0, 3).mapToObj(i -> Thread.ofPlatform().start(() -> {
+      try { go.await(); new Db(config); } catch (Throwable t) { failures.add(t); }
+    })).toList();
+    go.countDown();
+    for (var thread : threads) thread.join();
+    assertEquals(java.util.List.of(), java.util.List.copyOf(failures));
   }
 }

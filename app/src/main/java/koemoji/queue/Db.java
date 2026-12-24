@@ -48,80 +48,72 @@ public final class Db {
     walPath = Path.of(cfg.queueDb() + "-wal");
     this.busyTimeoutMs = busyTimeoutMs;
     // journal_mode は DB に永続する。接続のたびに適用するとロックを要するため、ここで 1 回だけ設定する
-    tx(c -> {
+    // 新しい DB を複数プロセスが同時に開くと、busy_timeout を待たずに SQLITE_BUSY になるので、やり直す
+    txRetryingBusy("journalMode", c -> {
       try (Statement s = c.createStatement()) { s.execute("PRAGMA journal_mode=WAL"); }
       return null;
     });
-    tx(c -> {
-      c.setAutoCommit(false);
+    txRetryingBusy("migrate", c -> {
       try (Statement s = c.createStatement()) {
-        s.execute("""
-            CREATE TABLE IF NOT EXISTS jobs(
-              job_id INTEGER PRIMARY KEY AUTOINCREMENT, utterance_id TEXT NOT NULL, revision INTEGER NOT NULL,
-              is_final INTEGER NOT NULL, audio_path TEXT NOT NULL, snapshot_bytes INTEGER NOT NULL,
-              engine TEXT NOT NULL, status TEXT NOT NULL, retry_count INTEGER NOT NULL DEFAULT 0,
-              next_run_at INTEGER NOT NULL, created_at INTEGER NOT NULL, started_at INTEGER, completed_at INTEGER,
-              worker_id TEXT, error TEXT, text TEXT, applied INTEGER NOT NULL DEFAULT 0)""");
-        s.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, next_run_at)");
-        s.execute("CREATE INDEX IF NOT EXISTS jobs_utt ON jobs(utterance_id)");
-        s.execute("CREATE INDEX IF NOT EXISTS jobs_path ON jobs(audio_path)");
-        s.execute("CREATE INDEX IF NOT EXISTS jobs_unapplied ON jobs(status) WHERE applied=0");
-        s.execute("CREATE TABLE IF NOT EXISTS guilds(guild_id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL)");
-        s.execute("CREATE TABLE IF NOT EXISTS guild_channels(guild_id INTEGER NOT NULL, engine TEXT NOT NULL, channel_id INTEGER NOT NULL, PRIMARY KEY(guild_id, engine))");
-        s.execute("CREATE TABLE IF NOT EXISTS schema_migrations(name TEXT PRIMARY KEY)");
-      }
-      try (var check = c.prepareStatement("SELECT 1 FROM schema_migrations WHERE name=?")) {
-        check.setString(1, "guild_channels_v1");
-        try (var r = check.executeQuery()) {
-          if (!r.next()) {
-            try (Statement s = c.createStatement()) {
-              s.executeUpdate("INSERT OR IGNORE INTO guild_channels(guild_id, engine, channel_id) SELECT guild_id, '', channel_id FROM guilds");
-            }
-            try (var mark = c.prepareStatement("INSERT INTO schema_migrations(name) VALUES(?)")) {
-              mark.setString(1, "guild_channels_v1");
-              mark.executeUpdate();
-            }
-          }
+        // capture と worker が同時に起動しても移行が重ならないよう、最初に書き込みロックを取る
+        s.execute("BEGIN IMMEDIATE");
+        try {
+          createSchema(c, s);
+          s.execute("COMMIT");
+        } catch (SQLException | RuntimeException e) {
+          s.execute("ROLLBACK");
+          throw e;
         }
       }
-      try (var check = c.prepareStatement("SELECT 1 FROM schema_migrations WHERE name=?")) {
-        check.setString(1, "asr_scores_v1");
-        try (var r = check.executeQuery()) {
-          if (!r.next()) {
-            try (Statement s = c.createStatement()) {
-              s.executeUpdate("ALTER TABLE jobs ADD COLUMN log_probability_sum REAL NOT NULL DEFAULT 0");
-              s.executeUpdate("ALTER TABLE jobs ADD COLUMN scored_token_count INTEGER NOT NULL DEFAULT 0");
-            }
-            try (var mark = c.prepareStatement("INSERT INTO schema_migrations(name) VALUES(?)")) {
-              mark.setString(1, "asr_scores_v1");
-              mark.executeUpdate();
-            }
-          }
-        }
-      }
-      try (var check = c.prepareStatement("SELECT 1 FROM schema_migrations WHERE name=?")) {
-        check.setString(1, "jobs_user_id_v1");
-        try (var r = check.executeQuery()) {
-          if (!r.next()) {
-            try (Statement s = c.createStatement()) {
-              s.executeUpdate("ALTER TABLE jobs ADD COLUMN user_id INTEGER");
-            }
-            try (var mark = c.prepareStatement("INSERT INTO schema_migrations(name) VALUES(?)")) {
-              mark.setString(1, "jobs_user_id_v1");
-              mark.executeUpdate();
-            }
-          }
-        }
-      }
-      try (Statement s = c.createStatement()) {
-        s.execute("""
-            CREATE TABLE IF NOT EXISTS utterance_quality(
-              utterance_id TEXT PRIMARY KEY, agreement REAL NOT NULL, low_agreement INTEGER NOT NULL,
-              engines INTEGER NOT NULL, computed_at INTEGER NOT NULL)""");
-      }
-      c.commit();
       return null;
     });
+  }
+
+  private static void createSchema(Connection c, Statement s) throws SQLException {
+    s.execute("""
+        CREATE TABLE IF NOT EXISTS jobs(
+          job_id INTEGER PRIMARY KEY AUTOINCREMENT, utterance_id TEXT NOT NULL, revision INTEGER NOT NULL,
+          is_final INTEGER NOT NULL, audio_path TEXT NOT NULL, snapshot_bytes INTEGER NOT NULL,
+          engine TEXT NOT NULL, status TEXT NOT NULL, retry_count INTEGER NOT NULL DEFAULT 0,
+          next_run_at INTEGER NOT NULL, created_at INTEGER NOT NULL, started_at INTEGER, completed_at INTEGER,
+          worker_id TEXT, error TEXT, text TEXT, applied INTEGER NOT NULL DEFAULT 0)""");
+    s.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, next_run_at)");
+    s.execute("CREATE INDEX IF NOT EXISTS jobs_utt ON jobs(utterance_id)");
+    s.execute("CREATE INDEX IF NOT EXISTS jobs_path ON jobs(audio_path)");
+    s.execute("CREATE INDEX IF NOT EXISTS jobs_unapplied ON jobs(status) WHERE applied=0");
+    s.execute("CREATE TABLE IF NOT EXISTS guilds(guild_id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL)");
+    s.execute("CREATE TABLE IF NOT EXISTS guild_channels(guild_id INTEGER NOT NULL, engine TEXT NOT NULL, channel_id INTEGER NOT NULL, PRIMARY KEY(guild_id, engine))");
+    s.execute("CREATE TABLE IF NOT EXISTS schema_migrations(name TEXT PRIMARY KEY)");
+    migrate(c, "guild_channels_v1",
+        "INSERT OR IGNORE INTO guild_channels(guild_id, engine, channel_id) SELECT guild_id, '', channel_id FROM guilds");
+    migrate(c, "asr_scores_v1",
+        "ALTER TABLE jobs ADD COLUMN log_probability_sum REAL NOT NULL DEFAULT 0",
+        "ALTER TABLE jobs ADD COLUMN scored_token_count INTEGER NOT NULL DEFAULT 0");
+    migrate(c, "jobs_user_id_v1", "ALTER TABLE jobs ADD COLUMN user_id INTEGER");
+    s.execute("""
+        CREATE TABLE IF NOT EXISTS utterance_quality(
+          utterance_id TEXT PRIMARY KEY, agreement REAL NOT NULL, low_agreement INTEGER NOT NULL,
+          engines INTEGER NOT NULL, computed_at INTEGER NOT NULL)""");
+    // 投稿が済んでいない発話の、エンジンごとの投稿先。再起動をまたいで結果を投稿するために持つ
+    s.execute("""
+        CREATE TABLE IF NOT EXISTS utterance_routes(
+          utterance_id TEXT NOT NULL, engine TEXT NOT NULL, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
+          started_at INTEGER NOT NULL, name TEXT NOT NULL, channel_id INTEGER, message_id INTEGER,
+          stable_text TEXT NOT NULL DEFAULT '', done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(utterance_id, engine))""");
+  }
+
+  private static void migrate(Connection c, String name, String... statements) throws SQLException {
+    try (var check = c.prepareStatement("SELECT 1 FROM schema_migrations WHERE name=?")) {
+      check.setString(1, name);
+      try (var r = check.executeQuery()) { if (r.next()) return; }
+    }
+    try (Statement s = c.createStatement()) {
+      for (String sql : statements) s.executeUpdate(sql);
+    }
+    try (var mark = c.prepareStatement("INSERT INTO schema_migrations(name) VALUES(?)")) {
+      mark.setString(1, name);
+      mark.executeUpdate();
+    }
   }
 
   private static void mkdirs(Config cfg) throws IOException {
@@ -239,22 +231,107 @@ public final class Db {
 
   /** userId は発話した Discord ユーザーの ID。不明なとき (replay など) は null。 */
   public void enqueue(String utt, int rev, boolean fin, String path, long bytes, String engine, Long userId) {
+    enqueueAll(utt, rev, fin, path, bytes, List.of(engine), userId);
+  }
+
+  /** 全エンジン分を 1 つのトランザクションで登録し、一部のエンジンだけに登録されないようにする。 */
+  public void enqueueAll(String utt, int rev, boolean fin, String path, long bytes, List<String> engines, Long userId) {
     txRetryingBusy("enqueue", c -> {
       c.setAutoCommit(false);
       long now = System.currentTimeMillis();
       try (var u = c.prepareStatement(
-          "UPDATE jobs SET status='superseded' WHERE utterance_id=? AND engine=? AND is_final=0 AND status='queued'")) {
-        u.setString(1, utt); u.setString(2, engine); u.executeUpdate();
-      }
-      try (var i = c.prepareStatement("""
-          INSERT INTO jobs(utterance_id,revision,is_final,audio_path,snapshot_bytes,engine,status,next_run_at,created_at,user_id)
-          VALUES(?,?,?,?,?,?,'queued',?,?,?)""")) {
-        i.setString(1, utt); i.setInt(2, rev); i.setInt(3, fin ? 1 : 0); i.setString(4, path);
-        i.setLong(5, bytes); i.setString(6, engine); i.setLong(7, now); i.setLong(8, now);
-        if (userId == null) i.setNull(9, Types.INTEGER); else i.setLong(9, userId);
-        i.executeUpdate();
+               "UPDATE jobs SET status='superseded' WHERE utterance_id=? AND engine=? AND is_final=0 AND status='queued'");
+           var i = c.prepareStatement("""
+               INSERT INTO jobs(utterance_id,revision,is_final,audio_path,snapshot_bytes,engine,status,next_run_at,created_at,user_id)
+               VALUES(?,?,?,?,?,?,'queued',?,?,?)""")) {
+        for (String engine : engines) {
+          u.setString(1, utt); u.setString(2, engine); u.executeUpdate();
+          i.setString(1, utt); i.setInt(2, rev); i.setInt(3, fin ? 1 : 0); i.setString(4, path);
+          i.setLong(5, bytes); i.setString(6, engine); i.setLong(7, now); i.setLong(8, now);
+          if (userId == null) i.setNull(9, Types.INTEGER); else i.setLong(9, userId);
+          i.executeUpdate();
+        }
       }
       c.commit();
+      return null;
+    });
+  }
+
+  /** 投稿が済んでいない発話の、1 エンジン分の情報。channelId と messageId は、ないとき null。done はそのエンジンの投稿が済んだことを示す。 */
+  public record Route(String engine, long guildId, long userId, long startedAtMs, String name, Long channelId, Long messageId, String stableText, boolean done) {}
+
+  public void saveRoutes(String utt, long guildId, long userId, long startedAtMs, String name, Collection<String> engines, Map<String, Long> channels) {
+    txRetryingBusy("saveRoutes", c -> {
+      c.setAutoCommit(false);
+      try (var p = c.prepareStatement(
+          "INSERT OR REPLACE INTO utterance_routes(utterance_id,engine,guild_id,user_id,started_at,name,channel_id) VALUES(?,?,?,?,?,?,?)")) {
+        for (String engine : engines) {
+          p.setString(1, utt); p.setString(2, engine); p.setLong(3, guildId); p.setLong(4, userId);
+          p.setLong(5, startedAtMs); p.setString(6, name);
+          if (channels.get(engine) == null) p.setNull(7, Types.INTEGER); else p.setLong(7, channels.get(engine));
+          p.executeUpdate();
+        }
+      }
+      c.commit();
+      return null;
+    });
+  }
+
+  public List<Route> routesOfUtterance(String utt) {
+    return tx(c -> {
+      var out = new ArrayList<Route>();
+      try (var p = c.prepareStatement(
+          "SELECT engine,guild_id,user_id,started_at,name,channel_id,message_id,stable_text,done FROM utterance_routes WHERE utterance_id=?")) {
+        p.setString(1, utt);
+        try (var r = p.executeQuery()) {
+          while (r.next()) {
+            long channel = r.getLong(6);
+            Long channelId = r.wasNull() ? null : channel;
+            long message = r.getLong(7);
+            Long messageId = r.wasNull() ? null : message;
+            out.add(new Route(r.getString(1), r.getLong(2), r.getLong(3), r.getLong(4), r.getString(5), channelId, messageId, r.getString(8), r.getInt(9) == 1));
+          }
+        }
+      }
+      return out;
+    });
+  }
+
+  /** 発話を表示しているメッセージと、その手前の確定済みテキストを控える。 */
+  public void saveMessage(String utt, String engine, long messageId, String stableText) {
+    txRetryingBusy("saveMessage", c -> {
+      try (var p = c.prepareStatement("UPDATE utterance_routes SET message_id=?, stable_text=? WHERE utterance_id=? AND engine=?")) {
+        p.setLong(1, messageId); p.setString(2, stableText); p.setString(3, utt); p.setString(4, engine);
+        p.executeUpdate();
+      }
+      return null;
+    });
+  }
+
+  /** 1 エンジン分の投稿を完了にする。投稿先の共有の判定に使うので、行は全エンジンが済むまで残す。 */
+  public void finishRoute(String utt, String engine) {
+    txRetryingBusy("finishRoute", c -> {
+      c.setAutoCommit(false);
+      try (var p = c.prepareStatement("UPDATE utterance_routes SET done=1 WHERE utterance_id=? AND engine=?");
+           var q = c.prepareStatement("""
+               DELETE FROM utterance_routes WHERE utterance_id=?
+               AND NOT EXISTS(SELECT 1 FROM utterance_routes WHERE utterance_id=? AND done=0)""")) {
+        p.setString(1, utt); p.setString(2, engine); p.executeUpdate();
+        q.setString(1, utt); q.setString(2, utt); q.executeUpdate();
+      }
+      c.commit();
+      return null;
+    });
+  }
+
+  /** ジョブが 1 件も登録されないまま残った発話情報を消す。 */
+  public void deleteOrphanRoutes(long olderThanMs) {
+    tx(c -> {
+      try (var p = c.prepareStatement(
+          "DELETE FROM utterance_routes WHERE started_at<? AND utterance_id NOT IN (SELECT utterance_id FROM jobs)")) {
+        p.setLong(1, System.currentTimeMillis() - olderThanMs);
+        p.executeUpdate();
+      }
       return null;
     });
   }
@@ -320,16 +397,26 @@ public final class Db {
    * すでに retryMax 回使い切ったジョブは失敗にし、worker を落とし続けるジョブが無限に繰り返されないようにする。
    */
   public int requeueStale(long timeoutMs, int retryMax) {
+    long startedBefore = System.currentTimeMillis() - timeoutMs;
     return tx(c -> {
-      long now = System.currentTimeMillis();
       try (var give = c.prepareStatement(
                "UPDATE jobs SET status='failed', completed_at=?, error='worker lost' WHERE status='processing' AND started_at<? AND retry_count>=?");
            var retry = c.prepareStatement(
                "UPDATE jobs SET status='queued', retry_count=retry_count+1 WHERE status='processing' AND started_at<?")) {
-        give.setLong(1, now); give.setLong(2, now - timeoutMs); give.setInt(3, retryMax);
+        give.setLong(1, System.currentTimeMillis()); give.setLong(2, startedBefore); give.setInt(3, retryMax);
         int failed = give.executeUpdate();
-        retry.setLong(1, now - timeoutMs);
+        retry.setLong(1, startedBefore);
         return failed + retry.executeUpdate();
+      }
+    });
+  }
+
+  /** 正常に終了するプロセスが、自分の取得したジョブ(worker_id が ownerPrefix で始まる)をキューへ戻す。ジョブの失敗ではないので、retry_count は増やさない。 */
+  public int requeueOwned(String ownerPrefix) {
+    return tx(c -> {
+      try (var p = c.prepareStatement("UPDATE jobs SET status='queued' WHERE status='processing' AND instr(worker_id, ?)=1")) {
+        p.setString(1, ownerPrefix);
+        return p.executeUpdate();
       }
     });
   }
@@ -385,9 +472,11 @@ public final class Db {
     tx(c -> {
       c.setAutoCommit(false);
       try (var p = c.prepareStatement("DELETE FROM jobs WHERE utterance_id=?");
-           var q = c.prepareStatement("DELETE FROM utterance_quality WHERE utterance_id=?")) {
+           var q = c.prepareStatement("DELETE FROM utterance_quality WHERE utterance_id=?");
+           var r = c.prepareStatement("DELETE FROM utterance_routes WHERE utterance_id=?")) {
         p.setString(1, utt); p.executeUpdate();
         q.setString(1, utt); q.executeUpdate();
+        r.setString(1, utt); r.executeUpdate();
       }
       c.commit();
       return null;
@@ -412,7 +501,7 @@ public final class Db {
         }
       }
       if (texts.size() < 2) return OptionalDouble.empty();
-      double agreement = koemoji.replay.TextDiff.agreement(texts);
+      double agreement = koemoji.TextDiff.agreement(texts);
       try (var p = c.prepareStatement("INSERT OR REPLACE INTO utterance_quality(utterance_id, agreement, low_agreement, engines, computed_at) VALUES(?,?,?,?,?)")) {
         p.setString(1, utt); p.setDouble(2, agreement); p.setInt(3, agreement < lowThreshold ? 1 : 0);
         p.setInt(4, texts.size()); p.setLong(5, System.currentTimeMillis());

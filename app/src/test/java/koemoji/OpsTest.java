@@ -16,7 +16,7 @@ import org.junit.jupiter.api.Test;
 
 class OpsTest {
   private static Config config(java.util.Map<String, String> extra) throws Exception {
-    var tmp = Files.createTempDirectory("cwops");
+    var tmp = koemoji.TestDirs.create("cwops");
     var env = new HashMap<>(extra);
     env.put("AUDIO_DIR", tmp.resolve("audio").toString());
     env.put("QUEUE_DB", tmp.resolve("q.db").toString());

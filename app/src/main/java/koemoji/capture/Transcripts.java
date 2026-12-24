@@ -5,11 +5,13 @@ import koemoji.queue.Db;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Consumer;
 import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
 import net.dv8tion.jda.api.entities.Message;
 import net.dv8tion.jda.api.entities.channel.middleman.MessageChannel;
+import net.dv8tion.jda.api.exceptions.ErrorResponseException;
+import net.dv8tion.jda.api.requests.ErrorResponse;
 import net.dv8tion.jda.api.utils.MarkdownSanitizer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -23,6 +25,8 @@ final class Transcripts {
   private static final long JOIN_GRACE_MS = 1_200;
   private static final long GROUP_RETENTION_MS = 60_000;
   static final long ACTIVE_UTTERANCE_TIMEOUT_MS = 60_000;
+  static final int SEND_ATTEMPTS = 7;  // 間隔の合計は約 1 分
+  private static final long SEND_RETRY_MS = 1_000;
 
   private static final class Msg {
     Group group;
@@ -33,7 +37,14 @@ final class Transcripts {
 
   private static final class Group {
     volatile Long messageId;
+    /** メッセージに暫定表示を載せている発話。 */
+    String shownPartialId;
     volatile boolean inflight;
+    volatile long retryAt;
+    volatile Runnable retry;
+    int failures;
+    /** 送信中か、失敗した送信のやり直しを待っている。 */
+    boolean busy() { return inflight || retry != null; }
     String stableText = "";
     String activeText = "";
     double stableLogProbabilitySum;
@@ -56,11 +67,12 @@ final class Transcripts {
     final Map<String, Long> routes;
     final String name;
     final Map<String, Msg> msgs = new ConcurrentHashMap<>();
-    final AtomicInteger remaining;
-    Utt(long guildId, long userId, long startedAtMs, Map<String, Long> routes, String name, int engines) {
+    /** 投稿が終わっていないエンジン。 */
+    final Set<String> pending = ConcurrentHashMap.newKeySet();
+    Utt(long guildId, long userId, long startedAtMs, Map<String, Long> routes, String name, Collection<String> engines) {
       this.guildId = guildId; this.userId = userId; this.startedAtMs = startedAtMs;
       this.routes = Map.copyOf(routes); this.name = name;
-      remaining = new AtomicInteger(engines);
+      pending.addAll(engines);
     }
   }
 
@@ -69,6 +81,8 @@ final class Transcripts {
   private final LongFunction<MessageChannel> channels;
   private final Map<String, Utt> utts = new ConcurrentHashMap<>();
   private final Map<GroupKey, Group> displayGroups = new ConcurrentHashMap<>();
+  /** やり直しを待つグループ。displayGroups から外れたグループの分もやり直せるよう、別に持つ。 */
+  private final Set<Group> retrying = ConcurrentHashMap.newKeySet();
 
   private final LongSupplier clock;
 
@@ -78,20 +92,58 @@ final class Transcripts {
     this.c = c; this.db = db; this.channels = channels; this.clock = clock;
   }
 
-  long inflightCount() { return displayGroups.values().stream().filter(group -> group.inflight).count(); }
+  long inflightCount() {
+    return java.util.stream.Stream.concat(displayGroups.values().stream(), retrying.stream()).distinct()
+        .filter(group -> group.busy() || group.deletePending).count();
+  }
 
   /** 発話の最初のジョブを登録する前に、投稿先の設定を控える。 */
   void register(String utteranceId, long guildId, long userId, long startedAtMs, String userName) {
     var engines = new HashSet<>(c.engines());
-    utts.put(utteranceId, new Utt(guildId, userId, startedAtMs, db.routesOf(guildId, engines), userName, engines.size()));
+    var routes = db.routesOf(guildId, engines);
+    db.saveRoutes(utteranceId, guildId, userId, startedAtMs, userName, engines, routes);
+    utts.put(utteranceId, new Utt(guildId, userId, startedAtMs, routes, userName, engines));
+  }
+
+  /** このプロセスが登録していない(再起動前の)発話を、DB から復元する。投稿が済んでいれば null。 */
+  private Utt restore(String id) {
+    var rows = db.routesOfUtterance(id);
+    if (rows.isEmpty()) return null;
+    var first = rows.get(0);
+    var routes = new HashMap<String, Long>();
+    for (var r : rows) if (r.channelId() != null) routes.put(r.engine(), r.channelId());
+    var u = new Utt(first.guildId(), first.userId(), first.startedAtMs(), routes, first.name(),
+        rows.stream().filter(r -> !r.done()).map(Db.Route::engine).toList());
+    for (var r : rows) {
+      if (r.done() || r.messageId() == null || r.channelId() == null) continue;
+      Group group = new Group();
+      group.messageId = r.messageId();
+      group.shownPartialId = id;
+      group.stableText = r.stableText();
+      group.stableScoreAvailable = r.stableText().isEmpty();  // 再起動前の分の信頼度は残っていない
+      group.activeUtteranceId = id;
+      group.activeUtt = u;
+      group.activeUpdatedAt = clock.getAsLong();
+      Msg m = new Msg();
+      m.group = group;
+      u.msgs.put(r.engine(), m);
+      displayGroups.putIfAbsent(new GroupKey(u.guildId, u.userId, r.engine(), r.channelId()), group);  // 再起動後の発話の表示は上書きしない
+    }
+    utts.put(id, u);
+    return u;
   }
 
   /** (発話, エンジン) ごとに、完了した最新のリビジョンを反映する。 */
   void apply() {
     var done = db.pollDone();
     long now = clock.getAsLong();
+    for (Group group : retrying) {
+      if (group.inflight || now < group.retryAt) continue;
+      retrying.remove(group);
+      if (group.retry != null) group.retry.run();
+    }
     displayGroups.forEach((key, group) -> {
-      if (group.activeUtteranceId != null && !group.inflight && !group.deletePending
+      if (group.activeUtteranceId != null && !group.busy() && !group.deletePending
           && now - group.activeUpdatedAt > ACTIVE_UTTERANCE_TIMEOUT_MS) {
         log.warn("abandoning utterance {} stuck without a final for guild {}, engine {}, channel {}",
             group.activeUtteranceId, key.guildId(), key.engine(), key.channelId());
@@ -99,9 +151,9 @@ final class Transcripts {
       }
     });
     displayGroups.forEach((key, group) -> {
-      if (group.deletePending && !group.inflight) deleteGroupMessage(key, group);
+      if (group.deletePending && !group.busy() && now >= group.retryAt) deleteGroupMessage(key, group);
     });
-    displayGroups.entrySet().removeIf(e -> !e.getValue().inflight && e.getValue().activeUtteranceId == null
+    displayGroups.entrySet().removeIf(e -> !e.getValue().busy() && e.getValue().activeUtteranceId == null
         && !e.getValue().deletePending && e.getValue().lastFinalAt > 0
         && now - e.getValue().lastFinalAt > GROUP_RETENTION_MS);
     if (done.isEmpty()) return;
@@ -112,26 +164,30 @@ final class Transcripts {
     groups.forEach((key, list) -> {
       String id = list.get(0).utteranceId(), engine = list.get(0).engine();
       Utt u = utts.get(id);
-      if (u == null) { list.forEach(d -> consumed.add(d.id())); return; }
+      if (u == null) u = restore(id);
+      if (u == null || !u.pending.contains(engine)) { list.forEach(d -> consumed.add(d.id())); return; }
       Msg m = u.msgs.computeIfAbsent(engine, k -> new Msg());
-      if (m.group != null && m.group.inflight) return;  // 行は未消化のまま残す。次の tick では最新の行だけを処理すればよい
+      if (m.group != null && m.group.busy()) return;  // 行は未消化のまま残す。次の tick では最新の行だけを処理すればよい
       Long channelId = u.routes.get(engine);
       if (m.group == null && channelId != null) {
         Group candidate = displayGroups.get(new GroupKey(u.guildId, u.userId, engine, channelId));
-        if (candidate != null && (candidate.inflight || candidate.deletePending
+        if (candidate != null && (candidate.busy() || candidate.deletePending
             || candidate.activeUtteranceId != null && !candidate.activeUtteranceId.equals(id))) return;
       }
       Db.Done best = list.stream().filter(Db.Done::isFinal).findFirst()
           .orElseGet(() -> list.stream().max(Comparator.comparingInt(Db.Done::revision)).get());
-      list.forEach(d -> consumed.add(d.id()));
       if (best.isFinal()) finalized.add(id);
-      if (best.revision() <= m.appliedRev) return;
-      if (best.status().equals("failed")) {
-        if (best.isFinal()) failFinal(id, u, engine, m, best.createdAt());
-        return;
+      if (best.revision() > m.appliedRev) {
+        if (best.status().equals("failed")) {
+          if (best.isFinal()) failFinal(id, u, engine, m, best.createdAt());
+        } else {
+          m.appliedRev = best.revision();
+          show(id, u, engine, m, best);
+          // final は投稿が終わるまで未消化のまま残し、途中で再起動しても投稿し直せるようにする
+          if (best.isFinal() && m.group != null && m.group.busy()) return;
+        }
       }
-      m.appliedRev = best.revision();
-      show(id, u, engine, m, best);
+      list.forEach(d -> consumed.add(d.id()));
     });
     db.markApplied(consumed);
     finalized.forEach(this::recordAgreement);
@@ -148,52 +204,89 @@ final class Transcripts {
     }
   }
 
-  private void settle(String id, Utt u) { if (u.remaining.decrementAndGet() <= 0) utts.remove(id); }
+  private void settle(String id, Utt u, String engine) {
+    persist(id, () -> db.finishRoute(id, engine));  // utts から外す前に保存し、復元で投稿し直さないようにする
+    u.pending.remove(engine);
+    if (u.pending.isEmpty()) utts.remove(id);
+  }
+
+  /** 復元用の情報の保存に失敗しても、投稿は続ける。 */
+  private static void persist(String id, Runnable write) {
+    try { write.run(); }
+    catch (RuntimeException e) { log.warn("could not update the saved state of utterance {}", id, e); }
+  }
 
   private void failFinal(String id, Utt u, String engine, Msg m, long completedAt) {
     Group group = m.group;
     if (group != null && id.equals(group.activeUtteranceId)) abandonActive(u, engine, group, completedAt);
-    settle(id, u);
+    settle(id, u, engine);
   }
 
   /** active 発話を破棄し、表示を確定済みテキストへ戻す (確定済みテキストが無ければメッセージを削除する)。 */
   private void abandonActive(Utt u, String engine, Group group, long at) {
+    clearActive(group);
+    group.lastFinalAt = at;
+    if (group.stableText.isEmpty()) {
+      Long channelId = u.routes.get(engine);
+      if (group.messageId != null) group.deletePending = true;
+      else displayGroups.remove(new GroupKey(u.guildId, u.userId, engine, channelId), group);
+    } else if (group.messageId != null) {
+      showStable(u, engine, group);
+    }
+  }
+
+  private static void clearActive(Group group) {
     group.activeText = "";
     group.activeLogProbabilitySum = 0;
     group.activeScoredTokenCount = 0;
     group.activeScoreAvailable = false;
     group.activeUtteranceId = null;
     group.activeUtt = null;
-    group.lastFinalAt = at;
-    if (group.stableText.isEmpty()) {
-      Long channelId = u.routes.get(engine);
-      if (group.messageId != null) group.deletePending = true;
-      else displayGroups.remove(new GroupKey(u.guildId, u.userId, engine, channelId), group);
+  }
+
+  /** 投稿済みのメッセージを、確定済みテキストだけに書き直す。 */
+  private void showStable(Utt u, String engine, Group group) {
+    Long channelId = u.routes.get(engine);
+    MessageChannel ch = channelId == null ? null : channels.apply(channelId);
+    group.retry = null;
+    if (ch == null) {  // 書き直せないので諦める。やり直し待ちのままにすると、後続の発話を止め続ける
+      group.failures = 0;
+      return;
     }
-    if (!group.stableText.isEmpty() && group.messageId != null) {
-      Long channelId = u.routes.get(engine);
-      MessageChannel ch = channelId == null ? null : channels.apply(channelId);
-      if (ch != null) {
-        boolean defaultFormat = c.messageFormat().equals(Config.DEFAULT_MESSAGE_FORMAT);
-        String user = escapeText(defaultFormat, u.name);
-        String text = escapeText(defaultFormat, group.stableText);
-        boolean sharesDestination = u.routes.values().stream().filter(channelId::equals).count() > 1;
-        String body = renderMessage(engine, user, text, sharesDestination, group, defaultFormat);
-        Long messageId = group.messageId;
-        group.inflight = true;
-        try {
-          ch.editMessageById(messageId, body).setAllowedMentions(List.of()).queue(
-              x -> group.inflight = false,
-              err -> {
-                group.inflight = false;
-                log.warn("cannot restore final transcript for guild {}, engine {}, channel {}", u.guildId, engine, channelId, err);
-              });
-        } catch (RuntimeException ex) {
-          group.inflight = false;
-          log.warn("cannot restore final transcript for guild {}, engine {}, channel {}", u.guildId, engine, channelId, ex);
-        }
-      }
+    boolean defaultFormat = c.messageFormat().equals(Config.DEFAULT_MESSAGE_FORMAT);
+    String user = escapeText(defaultFormat, u.name);
+    String text = escapeText(defaultFormat, group.stableText);
+    boolean sharesDestination = u.routes.values().stream().filter(channelId::equals).count() > 1;
+    String body = renderMessage(engine, user, text, sharesDestination, group, defaultFormat);
+    group.inflight = true;
+    retrying.add(group);  // 分割で displayGroups から外れたグループも、drain が待てるようにする
+    Consumer<Throwable> failed = err -> {
+      log.warn("cannot restore final transcript for guild {}, engine {}, channel {}", u.guildId, engine, channelId, err);
+      if (isUnknownMessage(err)) group.messageId = null;
+      else if (retryLater(group, () -> showStable(u, engine, group))) return;
+      group.failures = 0;
+      group.inflight = false;
+    };
+    try {
+      ch.editMessageById(group.messageId, body).setAllowedMentions(List.of()).queue(
+          x -> { group.failures = 0; group.inflight = false; }, failed);
+    } catch (RuntimeException ex) {
+      failed.accept(ex);
     }
+  }
+
+  private static boolean isUnknownMessage(Throwable err) {
+    return err instanceof ErrorResponseException e && e.getErrorResponse() == ErrorResponse.UNKNOWN_MESSAGE;
+  }
+
+  /** @return 試行回数が残っていて、やり直しを予約したら true */
+  private boolean retryLater(Group group, Runnable action) {
+    if (++group.failures >= SEND_ATTEMPTS) return false;
+    group.retryAt = clock.getAsLong() + (SEND_RETRY_MS << (group.failures - 1));
+    group.retry = action;
+    group.inflight = false;
+    retrying.add(group);
+    return true;
   }
 
   private void deleteGroupMessage(GroupKey key, Group group) {
@@ -203,25 +296,28 @@ final class Transcripts {
       return;
     }
     MessageChannel ch = channels.apply(key.channelId());
-    if (ch == null) return;
     Long messageId = group.messageId;
     group.inflight = true;
-    try {
-      ch.deleteMessageById(messageId).queue(
-          x -> {
-            group.messageId = null;
-            group.deletePending = false;
-            group.inflight = false;
-            displayGroups.remove(key, group);
-          }, err -> {
-            group.inflight = false;
-            log.warn("cannot retract failed transcript for guild {}, engine {}, channel {}",
-                key.guildId(), key.engine(), key.channelId(), err);
-          });
-    } catch (RuntimeException ex) {
+    Runnable gone = () -> {
+      group.messageId = null;
+      group.deletePending = false;
+      group.failures = 0;
       group.inflight = false;
+      displayGroups.remove(key, group);
+    };
+    Consumer<Throwable> failed = err -> {
       log.warn("cannot retract failed transcript for guild {}, engine {}, channel {}",
-          key.guildId(), key.engine(), key.channelId(), ex);
+          key.guildId(), key.engine(), key.channelId(), err);
+      // 消せないメッセージのために、後続の発話の投稿を止め続けない
+      if (isUnknownMessage(err) || ++group.failures >= SEND_ATTEMPTS) { gone.run(); return; }
+      group.retryAt = clock.getAsLong() + (SEND_RETRY_MS << (group.failures - 1));
+      group.inflight = false;
+    };
+    try {
+      if (ch == null) throw new IllegalStateException("channel is not available: " + key.channelId());
+      ch.deleteMessageById(messageId).queue(x -> gone.run(), failed);
+    } catch (RuntimeException ex) {
+      failed.accept(ex);
     }
   }
 
@@ -240,11 +336,15 @@ final class Transcripts {
     return m.appendTail(sb).toString();
   }
 
+  private static String confidenceSuffix(Group group) {
+    Double confidence = confidence(group);
+    return confidence == null ? "" : " (" + Math.round(confidence * 100) + "%)";
+  }
+
   private String renderMessage(String engine, String user, String text, boolean sharesDestination,
       Group group, boolean defaultFormat) {
     String body = render(engine, user, text, sharesDestination);
-    Double confidence = confidence(group);
-    String suffix = confidence == null ? "" : " (" + Math.round(confidence * 100) + "%)";
+    String suffix = confidenceSuffix(group);
     int maxBodyLength = 2000 - suffix.length();
     if (body.length() > maxBodyLength) {
       int end = defaultFormat ? maxBodyLength - 1 : maxBodyLength;
@@ -390,20 +490,20 @@ final class Transcripts {
     boolean fin = d.isFinal();
     if (channelId == null) {
       log.warn("no transcript channel configured for guild {}, engine {}; dropping utterance {}", u.guildId, engine, id);
-      if (fin) settle(id, u);
+      if (fin) settle(id, u, engine);
       return;
     }
     MessageChannel ch = channels.apply(channelId);
     if (ch == null) {
       log.warn("transcript channel {} not found for guild {}, engine {}; dropping utterance {}", channelId, u.guildId, engine, id);
-      if (fin) settle(id, u);
+      if (fin) settle(id, u, engine);
       return;
     }
     if (text.isEmpty() && !fin) return;
 
     Group group = m.group;
     if (group == null && text.isEmpty()) {
-      if (fin) settle(id, u);
+      if (fin) settle(id, u, engine);
       return;
     }
     if (group == null) {
@@ -443,7 +543,11 @@ final class Transcripts {
     String pendingText = joinText(group.stableText, group.activeText);
     if (pendingText.length() > 0) {
       String pendingBody = render(engine, user, escapeText(defaultFormat, pendingText), sharesDestination);
-      if (pendingBody.length() > 2000 && !group.stableText.isEmpty()) {
+      if (pendingBody.length() + confidenceSuffix(group).length() > 2000 && !group.stableText.isEmpty()) {
+        if (group.messageId != null && id.equals(group.shownPartialId)) {  // 次のメッセージへ移す発話の暫定表示を、元のメッセージに残さない
+          clearActive(group);
+          showStable(u, engine, group);
+        }
         Group split = new Group();
         split.activeText = text;
         split.activeLogProbabilitySum = d.logProbabilitySum();
@@ -485,29 +589,58 @@ final class Transcripts {
           if (group.messageId == null) displayGroups.remove(new GroupKey(u.guildId, u.userId, engine, channelId), group);
           else deleteGroupMessage(new GroupKey(u.guildId, u.userId, engine, channelId), group);
         }
-        settle(id, u);
+        settle(id, u, engine);
       }
       return;
     }
 
     String body = renderMessage(engine, user, escapeText(defaultFormat, combined), sharesDestination, group, defaultFormat);
 
-    Group currentGroup = group;
-    currentGroup.inflight = true;
-    Runnable done = () -> { currentGroup.inflight = false; if (fin) settle(id, u); };
+    deliver(id, u, engine, group, channelId, ch, body, fin);
+  }
+
+  /** 送信か編集を行う。final の失敗は間隔を空けてやり直す。partial は次の結果で上書きされるのでやり直さない。 */
+  private void deliver(String id, Utt u, String engine, Group group, long channelId, MessageChannel ch, String body, boolean fin) {
+    group.retry = null;
+    group.inflight = true;
+    boolean unsaved = !id.equals(group.shownPartialId);  // 同じ発話の暫定表示の編集では、保存する内容が変わらない
+    group.shownPartialId = fin ? null : id;
+    Runnable finished = () -> {
+      group.failures = 0;
+      group.inflight = false;
+      if (fin) settle(id, u, engine);
+    };
     try {
-      if (currentGroup.messageId == null) {
+      if (group.messageId == null) {
         ch.sendMessage(body).setAllowedMentions(List.of()).queue(
-            (Message sent) -> { currentGroup.messageId = sent.getIdLong(); done.run(); },
-            err -> { log.warn("send failed for guild {}, engine {}, channel {}", u.guildId, engine, channelId, err); done.run(); });
+            (Message sent) -> {
+              group.messageId = sent.getIdLong();
+              if (!fin) persist(id, () -> db.saveMessage(id, engine, group.messageId, group.stableText));
+              finished.run();
+            },
+            err -> deliveryFailed(id, u, engine, group, channelId, ch, body, fin, err));
       } else {
-        ch.editMessageById(currentGroup.messageId, body).setAllowedMentions(List.of()).queue(
-            x -> done.run(), err -> { log.warn("edit failed for guild {}, engine {}, channel {}", u.guildId, engine, channelId, err); done.run(); });
+        if (!fin && unsaved) persist(id, () -> db.saveMessage(id, engine, group.messageId, group.stableText));
+        ch.editMessageById(group.messageId, body).setAllowedMentions(List.of()).queue(
+            x -> finished.run(), err -> deliveryFailed(id, u, engine, group, channelId, ch, body, fin, err));
       }
     } catch (RuntimeException ex) {  // JDA は権限を同期的に検査する(例: bot が「メッセージを送信」を失った場合)
-      log.warn("cannot post for guild {}, engine {}, channel {}", u.guildId, engine, channelId, ex);
-      done.run();
+      deliveryFailed(id, u, engine, group, channelId, ch, body, fin, ex);
     }
+  }
+
+  private void deliveryFailed(String id, Utt u, String engine, Group group, long channelId, MessageChannel ch, String body,
+      boolean fin, Throwable err) {
+    log.warn("post failed for guild {}, engine {}, channel {}", u.guildId, engine, channelId, err);
+    // 削除されたメッセージは編集し直せないので、次は新しく送る
+    if (isUnknownMessage(err)) group.messageId = null;
+    if (fin && retryLater(group, () -> {
+      MessageChannel current = channels.apply(channelId);
+      deliver(id, u, engine, group, channelId, current == null ? ch : current, body, true);
+    })) return;
+    group.failures = 0;
+    group.inflight = false;
+    if (fin) settle(id, u, engine);
   }
 
   private static String joinText(String left, String right) {

@@ -21,16 +21,14 @@ class UserPipelineDrainTest {
     UserPipeline pipeline = fixture.pipeline();
 
     Bot bot = new Bot(fixture.config(), fixture.db());
-    Object handler = handler(bot);
-    var users = field(handler.getClass(), "users");
-    ((Map<Long, UserPipeline>) users.get(handler)).put(1L, pipeline);
-    var handlers = field(Bot.class, "handlers");
-    ((Map<Long, Object>) handlers.get(bot)).put(1L, handler);
+    Bot.Handler handler = handler(bot);
+    handler.users.put(1L, pipeline);
+    bot.handlers.put(1L, handler);
     var drain = new UpdateDrain(fixture.db(), bot, null);
 
     assertFalse(drain.begin());
     assertEquals(UpdateDrain.Phase.FAILED, drain.status().phase());
-    assertTrue(field(handler.getClass(), "accepting").getBoolean(handler));
+    assertTrue(handler.accepting);
   }
 
   @Test void closingAPipelineAgainSucceeds() throws Exception {
@@ -43,9 +41,9 @@ class UserPipelineDrainTest {
   @Test void aDrainFailureDoesNotFailTheNextDrainOnceTheCauseIsGone() throws Exception {
     Fixture fixture = fixture();
     Bot bot = new Bot(fixture.config(), fixture.db());
-    Object handler = handler(bot);
-    ((Map<Long, UserPipeline>) field(handler.getClass(), "users").get(handler)).put(1L, fixture.pipeline());
-    ((Map<Long, Object>) field(Bot.class, "handlers").get(bot)).put(1L, handler);
+    Bot.Handler handler = handler(bot);
+    handler.users.put(1L, fixture.pipeline());
+    bot.handlers.put(1L, handler);
 
     assertFalse(bot.beginDrain());
 
@@ -54,7 +52,7 @@ class UserPipelineDrainTest {
         var statement = connection.createStatement()) {
       statement.execute("DROP TRIGGER reject_final");
     }
-    ((Map<Long, UserPipeline>) field(handler.getClass(), "users").get(handler)).put(2L, speaking(fixture.config(), fixture.db()));
+    handler.users.put(2L, speaking(fixture.config(), fixture.db()));
 
     assertTrue(bot.beginDrain());
   }
@@ -62,9 +60,9 @@ class UserPipelineDrainTest {
   @Test void aDrainThatFailedBeforeDoesNotMakeTheUpdateDrainRefuseTheNextBegin() throws Exception {
     Fixture fixture = fixture();
     Bot bot = new Bot(fixture.config(), fixture.db());
-    Object handler = handler(bot);
-    ((Map<Long, UserPipeline>) field(handler.getClass(), "users").get(handler)).put(1L, fixture.pipeline());
-    ((Map<Long, Object>) field(Bot.class, "handlers").get(bot)).put(1L, handler);
+    Bot.Handler handler = handler(bot);
+    handler.users.put(1L, fixture.pipeline());
+    bot.handlers.put(1L, handler);
     var drain = new UpdateDrain(fixture.db(), bot, null);
 
     assertFalse(drain.begin());
@@ -84,10 +82,10 @@ class UserPipelineDrainTest {
       statement.execute("DROP TRIGGER reject_final");
     }
     UserPipeline pipeline = speaking(fixture.config(), fixture.db());
-    field(UserPipeline.class, "out").set(pipeline, new java.io.OutputStream() {
+    pipeline.out = new java.io.OutputStream() {
       @Override public void write(int b) {}
       @Override public void close() throws java.io.IOException { throw new java.io.IOException("disk full"); }
-    });
+    };
 
     assertTrue(pipeline.closeForDrain());
   }
@@ -95,9 +93,9 @@ class UserPipelineDrainTest {
   @Test void cancelReturnsAFailedDrainToRunning() throws Exception {
     Fixture fixture = fixture();
     Bot bot = new Bot(fixture.config(), fixture.db());
-    Object handler = handler(bot);
-    ((Map<Long, UserPipeline>) field(handler.getClass(), "users").get(handler)).put(1L, fixture.pipeline());
-    ((Map<Long, Object>) field(Bot.class, "handlers").get(bot)).put(1L, handler);
+    Bot.Handler handler = handler(bot);
+    handler.users.put(1L, fixture.pipeline());
+    bot.handlers.put(1L, handler);
     var drain = new UpdateDrain(fixture.db(), bot, null);
     assertFalse(drain.begin());
 
@@ -108,7 +106,7 @@ class UserPipelineDrainTest {
   private record Fixture(Config config, Db db, UserPipeline pipeline) {}
 
   private static Fixture fixture() throws Exception {
-    Path dir = Files.createTempDirectory("koemoji-drain");
+    Path dir = koemoji.TestDirs.create("koemoji-drain");
     var env = Map.of(
         "MODE", "capture",
         "AUDIO_DIR", dir.resolve("audio").toString(),
@@ -136,19 +134,29 @@ class UserPipelineDrainTest {
     return pipeline;
   }
 
-  private static Object handler(Bot bot) throws Exception {
-    Class<?> type = java.util.Arrays.stream(Bot.class.getDeclaredClasses())
-        .filter(nested -> nested.getSimpleName().equals("Handler")).findFirst().orElseThrow();
-    var constructor = type.getDeclaredConstructor(Bot.class, Guild.class);
-    constructor.setAccessible(true);
+  private static Bot.Handler handler(Bot bot) {
     Guild guild = (Guild) Proxy.newProxyInstance(Guild.class.getClassLoader(), new Class<?>[] {Guild.class},
         (proxy, method, args) -> null);
-    return constructor.newInstance(bot, guild);
+    return bot.new Handler(guild);
   }
 
-  private static java.lang.reflect.Field field(Class<?> type, String name) throws Exception {
-    var field = type.getDeclaredField(name);
-    field.setAccessible(true);
-    return field;
+  @Test void audioThreadOnlyQueuesTheDatabaseWrites() throws Exception {
+    Fixture fixture = fixture();
+    var queued = new java.util.ArrayList<Runnable>();
+    var notified = new java.util.ArrayList<String>();
+    var clock = new java.util.concurrent.atomic.AtomicLong(1_000_000);
+    var pipeline = new UserPipeline(fixture.config(), fixture.db(), "test", 1L, (id, startedAtMs) -> notified.add(id),
+        new UserPipeline.VadDetector() {
+          @Override public float compute(float[] samples) { return 1; }
+          @Override public void reset() {}
+          @Override public void release() {}
+        }, clock::get, queued::add);
+
+    pipeline.accept(new byte[UserPipeline.WIN * 3 * 4 * 5]);
+    clock.addAndGet(60_000);
+    pipeline.tick();
+
+    assertEquals(java.util.List.of(), notified);
+    assertEquals(1, queued.size());
   }
 }

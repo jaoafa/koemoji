@@ -38,7 +38,7 @@ final class Speaker implements AutoCloseable {
             GatewayIntent.GUILD_VOICE_STATES, GatewayIntent.GUILD_MESSAGES, GatewayIntent.MESSAGE_CONTENT)
         .enableCache(CacheFlag.VOICE_STATE)
         .setMemberCachePolicy(MemberCachePolicy.VOICE)
-        .setAudioModuleConfig(new AudioModuleConfig().withDaveSessionFactory(new DaveObserver(new JDaveSessionFactory())))
+        .setAudioModuleConfig(new AudioModuleConfig().withDaveSessionFactory(new JDaveSessionFactory()))
         .addEventListeners(transcripts)
         .build().awaitReady();
     guild = jda.getGuildById(env.getLong("E2E_GUILD_ID"));

@@ -2,7 +2,8 @@
 # sherpa-onnx は Maven Central にないので、token score を有効にした Java と JNI の API をビルドする。
 set -euo pipefail
 cd "$(dirname "$0")/.."
-V=$(grep -oP '<sherpa.version>\K[^<]+' pom.xml)
+# Docker は、この層のキャッシュを保つため pom.xml を置かずに SHERPA_VERSION で版を渡す
+V=${SHERPA_VERSION:-$(grep -oP '<sherpa.version>\K[^<]+' pom.xml)}
 # 取得物の SHA-256。sherpa.version を上げるときは、新しい版のソース tarball とネイティブ jar を取得して計測し、ここへ足す。
 case "$V" in
   2.0.4)

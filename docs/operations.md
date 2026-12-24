@@ -70,7 +70,7 @@ Discord 上で、文字起こしを投稿したいテキストチャンネルで
 
 ## 自動更新
 
-- `updater` は GitHub Releases の stable version を 10 分ごとに確認し、latest tag を使うアプリ service だけを更新します。version 固定や digest 固定の service は対象外です。更新前に音声・キュー・Discord 投稿を drain し、更新後の health check に失敗した場合は直前の image に戻し、そのリリースを `data/update-state/failed-release.json` に記録して、より新しいリリースが出るまで再試行しません。同じリリースをもう一度試したいときは、このファイルを削除してください。drain が 60 秒以内に完了しない場合や、アプリが drain を拒否した場合(`/update/drain` が 409 を返したとき)は更新を中止します。capture が READY になった後に録音が再開するまでのリースは 120 秒で、worker の drain を待つ間に切れないようにしています。`docker stop` の SIGTERM では、録音中の発話を閉じて final をキューへ登録してから、Discord の接続を閉じます。
+- `updater` は GitHub Releases の stable version を 10 分ごとに確認し、latest tag を使うアプリ service だけを更新します。version 固定や digest 固定の service は対象外です。新しい image を取得したら、サービスを止める前に `docker compose run` で `download-models` を実行し、モデルを揃えます。取得に失敗した場合は更新を中止し、次の確認でやり直します。更新前に音声・キュー・Discord 投稿を drain し、更新後の health check に失敗した場合は直前の image に戻し、そのリリースを `data/update-state/failed-release.json` に記録して、より新しいリリースが出るまで再試行しません。同じリリースをもう一度試したいときは、このファイルを削除してください。新しいコンテナを起動できない場合も同じ扱いです。直前の image へ戻せない場合は 60 秒ごとに再試行し、その間により新しいリリースが出たら、そちらを適用します。drain が 60 秒以内に完了しない場合や、アプリが drain を拒否した場合(`/update/drain` が 409 を返したとき)は更新を中止します。capture が READY になった後に録音が再開するまでのリースは 120 秒で、worker の drain を待つ間に切れないようにしています。`docker stop` の SIGTERM では、録音中の発話を閉じて final をキューへ登録してから、Discord の接続を閉じます。
 - drain の途中で、開いている発話の final をキューへ登録できなかった場合は、その更新を中止して録音を再開します(`/update/drain` は 409 を返します)。失敗は drain ごとに判定するので、次の更新確認で drain をやり直し、登録できれば更新を続けます。drain の外で final の登録に失敗した場合は、ログ(`enqueue failed; dropping utterance`)に残るだけで、更新は止まりません。DB の状態とログは、必要に応じて確認してください。
 - updater は Docker socket と Compose 設定を読み取り専用で mount します。Docker socket はホスト上の root 相当の操作権限を与え、Compose 設定には `.env` の Discord token が含まれます。信頼できる管理者だけがホストと Compose 設定を変更できる環境で実行してください。`UPDATE_CONTROL_SECRET` は推測困難な値を `.env` に保存し、ファイル権限を制限してください。
 
@@ -102,11 +102,13 @@ docker compose run --rm koemoji replay \
 | `--engines` | ○ | 再認識するエンジン(カンマ区切り) |
 | `--queue-db` | | `queue.db`。指定すると、対象の発話と読み込むバイト数を `queue.db` から決め、保存時の認識結果も比較します。省略すると、`--audio-dir` の `*.pcm` 全体を対象にします |
 | `--reference` | | 正解の文字起こし。UTF-8 で、1 行に `utterance_id`、TAB、本文の順に書きます。指定すると CER を出します |
-| `--pad-ms` | | 前後に足す無音の長さ(ミリ秒)の候補。カンマ区切り。省略すると、エンジンごとの環境設定(`ASR_PAD_MS`、`ASR_PAD_MS_BY_ENGINE`)を使います |
+| `--pad-ms` | | 前後に足す無音の長さ(ミリ秒)の候補。カンマ区切り。省略すると、エンジンごとの環境設定(`ASR_PAD_MS`、`ASR_PAD_MS_BY_ENGINE`)を使います。前処理を掛けない `azure-mai-transcribe-2` は、`--pad-ms` と `--normalize` に関係なく 1 条件です |
 | `--normalize` | | 音量正規化の候補(`off`、`on`)。カンマ区切り。省略すると、エンジンごとの環境設定(`ASR_NORMALIZE_ENGINES`)を使います |
 | `--limit` | | 先頭から数えて、この件数の発話だけを対象にします |
 | `--top` | | 不一致の大きい発話を何件載せるか(既定 `20`) |
 | `--out` | | 結果の出力先(既定 `replay-out`)。存在しないか、空のディレクトリだけ指定できます |
+
+一部の発話の読み込みや認識に失敗しても、残りを処理して結果を書き出し、終了コード `1` で終了します。
 
 条件は、エンジン、`--pad-ms`、`--normalize` のすべての組み合わせです(`<engine>/pad<ms>/norm<on|off>`)。`--queue-db` を指定したときは、保存時の認識結果(`saved/<engine>`)も条件に加わります。
 

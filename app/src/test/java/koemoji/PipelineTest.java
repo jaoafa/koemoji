@@ -15,13 +15,13 @@ class PipelineTest {
   @Test void wavBecomesPartialsAndFinal() throws Exception {
     ModelFixtures.vad();
     short[] wav = ModelFixtures.jaWav();
-    Path tmp = Files.createTempDirectory("cw");
+    Path tmp = koemoji.TestDirs.create("cw");
     var env = java.util.Map.of("AUDIO_DIR", tmp.resolve("audio").toString(), "QUEUE_DB", tmp.resolve("q.db").toString(),
         "ASR_ENGINES", "sensevoice", "ASR_THREADS", "2", "ASR_LANGUAGE", "", "PARTIAL_INTERVAL_MS", "500",
         "RETRY_MAX", "2", "RETRY_BACKOFF_MS", "100");
     var c = Config.of(env::get);
     var db = new Db(c);
-    Worker.start(c, db);
+    var worker = Worker.start(c, db);
     var utts = new java.util.ArrayList<String>();
     var p = new UserPipeline(c, db, "test", utts::add);
 
@@ -47,5 +47,6 @@ class PipelineTest {
     assertEquals(utts.size(), texts.size(), "every utterance must get a final");
     assertTrue(texts.values().stream().anyMatch(t -> !t.isBlank()), "no text recognized: " + texts);
     System.out.println("RESULT " + texts);
+    worker.stopClaims();  // 同じ JVM の後続のテストで、このキューを読み続けないようにする
   }
 }

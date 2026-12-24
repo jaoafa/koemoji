@@ -43,7 +43,7 @@ class ModelsTest {
   }
 
   @Test void extractDropsTheTopLevelDirectory() throws Exception {
-    Path dest = Files.createTempDirectory("cwm").resolve("model");
+    Path dest = koemoji.TestDirs.create("cwm").resolve("model");
     Models.extract(new ByteArrayInputStream(archive("top/", null, "top/tokens.txt", "abc", "top/sub/a.onnx", "x")), dest);
     assertEquals("abc", Files.readString(dest.resolve("tokens.txt")));
     assertTrue(Files.exists(dest.resolve("sub/a.onnx")));
@@ -53,13 +53,13 @@ class ModelsTest {
   }
 
   @Test void extractRejectsPathsEscapingTheDestination() throws Exception {
-    Path dest = Files.createTempDirectory("cwm").resolve("model");
+    Path dest = koemoji.TestDirs.create("cwm").resolve("model");
     assertThrows(IOException.class, () -> Models.extract(new ByteArrayInputStream(archive("top/../../evil.txt", "x")), dest));
     assertFalse(Files.exists(dest.getParent().resolve("evil.txt")));
   }
 
   @Test void existingModelsAreNotDownloadedAgain() throws Exception {
-    Path dir = Files.createTempDirectory("cwm");
+    Path dir = koemoji.TestDirs.create("cwm");
     Files.createDirectories(dir.resolve("sensevoice"));
     Files.writeString(dir.resolve("silero_vad.onnx"), "stub");
     var env = Map.of("MODELS_DIR", dir.toString(), "VAD_MODEL", dir.resolve("silero_vad.onnx").toString(), "ASR_ENGINES", "sensevoice");
@@ -67,8 +67,21 @@ class ModelsTest {
     assertEquals("stub", Files.readString(dir.resolve("silero_vad.onnx")));
   }
 
+  @Test void aReadOnlyCacheWithoutAVersionRecordIsStillUsed() throws Exception {
+    Path dir = koemoji.TestDirs.create("cwm");
+    Files.createDirectories(dir.resolve("sensevoice"));
+    Files.writeString(dir.resolve("silero_vad.onnx"), "stub");
+    var env = Map.of("MODELS_DIR", dir.toString(), "VAD_MODEL", dir.resolve("silero_vad.onnx").toString(), "ASR_ENGINES", "sensevoice");
+    Files.setPosixFilePermissions(dir, java.nio.file.attribute.PosixFilePermissions.fromString("r-x------"));
+    try {
+      assertDoesNotThrow(() -> Models.ensure(Config.of(env::get)));
+    } finally {
+      Files.setPosixFilePermissions(dir, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"));
+    }
+  }
+
   @Test void workerOnlyModeSkipsTheVadModel() throws Exception {
-    Path dir = Files.createTempDirectory("cwm");
+    Path dir = koemoji.TestDirs.create("cwm");
     Files.createDirectories(dir.resolve("sensevoice"));
     var env = Map.of("MODE", "worker", "MODELS_DIR", dir.toString(), "VAD_MODEL", dir.resolve("silero_vad.onnx").toString());
     Models.ensure(Config.of(env::get));
@@ -76,7 +89,7 @@ class ModelsTest {
   }
 
   @Test void extractAcceptsADestinationThatIsNotNormalized() throws Exception {
-    Path base = Files.createTempDirectory("cwm");
+    Path base = koemoji.TestDirs.create("cwm");
     Path dest = base.resolve("x/../model");  // MODELS_DIR=./models のような相対表記
     Models.extract(new ByteArrayInputStream(archive("top/", null, "top/tokens.txt", "abc")), dest);
     assertEquals("abc", Files.readString(base.resolve("model/tokens.txt")));
@@ -118,7 +131,7 @@ class ModelsTest {
     server.setExecutor(pool);
     server.start();
     try {
-      Path dir = Files.createTempDirectory("cwm");
+      Path dir = koemoji.TestDirs.create("cwm");
       var env = Map.of("MODELS_DIR", dir.toString(), "VAD_MODEL", dir.resolve("silero_vad.onnx").toString(), "ASR_ENGINES", "sensevoice");
       var src = new Models.Source("http://127.0.0.1:" + server.getAddress().getPort() + "/", Duration.ofSeconds(5), read, table());
       check.run(src, Config.of(env::get), dir);
@@ -126,6 +139,10 @@ class ModelsTest {
       server.stop(0);
       pool.shutdownNow();
     }
+  }
+
+  private static void assertNoPartLeft(Path dir) throws IOException {
+    try (var ls = Files.list(dir)) { assertTrue(ls.noneMatch(p -> p.getFileName().toString().contains(".part"))); }
   }
 
   private static void assertNothingLeftBehind(Path dir) throws IOException {
@@ -138,7 +155,67 @@ class ModelsTest {
     withServer(x -> respond(x, GOOD_ARCHIVE, GOOD_ARCHIVE.length), Duration.ofSeconds(5), (src, c, dir) -> {
       Models.ensureWorkers(c, src);
       assertEquals("abc", Files.readString(dir.resolve("sensevoice/tokens.txt")));
-      assertFalse(Files.exists(dir.resolve("sensevoice.part")));
+      assertNoPartLeft(dir);
+    });
+  }
+
+  @Test void aCacheRecordedForAnotherVersionIsDownloadedAgain() throws Exception {
+    withServer(x -> respond(x, GOOD_ARCHIVE, GOOD_ARCHIVE.length), Duration.ofSeconds(5), (src, c, dir) -> {
+      Models.ensureWorkers(c, src);
+      Files.writeString(dir.resolve("sensevoice/tokens.txt"), "old");
+      Models.ensureWorkers(c, src);
+      assertEquals("old", Files.readString(dir.resolve("sensevoice/tokens.txt")));
+      Files.writeString(dir.resolve("sensevoice/.sha256"), "0".repeat(64));
+      Models.ensureWorkers(c, src);
+      assertEquals("abc", Files.readString(dir.resolve("sensevoice/tokens.txt")));
+    });
+  }
+
+  @Test void concurrentRefetchesOfAnOutdatedCacheNeverLeaveItIncomplete() throws Exception {
+    var names = new String[400];
+    for (int i = 0; i < names.length; i += 2) {
+      names[i] = "top/f" + i;
+      names[i + 1] = "x";
+    }
+    byte[] body = archive(names);
+    var table = Map.of("sensevoice", new ModelTable.Entry("sensevoice", "sv-archive", sha256(body)));
+    withServer(x -> respond(x, body, body.length), Duration.ofSeconds(5), (src, c, dir) -> {
+      var source = new Models.Source(src.base(), src.connect(), src.read(), table);
+      var pool = Executors.newFixedThreadPool(4);
+      try {
+        for (int round = 0; round < 60; round++) {
+          Files.createDirectories(dir.resolve("sensevoice"));
+          Files.writeString(dir.resolve("sensevoice/.sha256"), "0".repeat(64));
+          var tasks = java.util.Collections.nCopies(4, java.util.concurrent.Executors.callable(() -> Models.ensureWorkers(c, source)));
+          for (var f : pool.invokeAll(tasks)) f.get();
+          try (var ls = Files.list(dir.resolve("sensevoice"))) {
+            assertEquals(201, ls.count(), "200 files and the marker in round " + round);
+          }
+          assertNoPartLeft(dir);
+        }
+      } finally {
+        pool.shutdownNow();
+      }
+    });
+  }
+
+  @Test void anUnrecordedCacheOfALaterModelVersionIsDownloadedAgain() throws Exception {
+    withServer(x -> respond(x, GOOD_ARCHIVE, GOOD_ARCHIVE.length), Duration.ofSeconds(5), (src, c, dir) -> {
+      Files.createDirectories(dir.resolve("sensevoice"));
+      Files.writeString(dir.resolve("sensevoice/tokens.txt"), "old");
+      Models.ensureWorkers(c, src);
+      assertEquals("abc", Files.readString(dir.resolve("sensevoice/tokens.txt")));
+    });
+  }
+
+  @Test void onlyStaleWorkDirectoriesAreRemoved() throws Exception {
+    withServer(x -> respond(x, GOOD_ARCHIVE, GOOD_ARCHIVE.length), Duration.ofSeconds(5), (src, c, dir) -> {
+      Path stale = Files.createDirectory(dir.resolve("sensevoice.part-stale"));
+      Path running = Files.createDirectory(dir.resolve("sensevoice.part-running"));
+      Files.setLastModifiedTime(stale, java.nio.file.attribute.FileTime.from(java.time.Instant.now().minus(Duration.ofDays(2))));
+      Models.ensureWorkers(c, src);
+      assertFalse(Files.exists(stale));
+      assertTrue(Files.exists(running));
     });
   }
 
@@ -146,7 +223,7 @@ class ModelsTest {
     withServer(x -> respond(x, VAD_BYTES, VAD_BYTES.length), Duration.ofSeconds(5), (src, c, dir) -> {
       Models.ensureCapture(c, src);
       assertArrayEquals(VAD_BYTES, Files.readAllBytes(dir.resolve("silero_vad.onnx")));
-      assertFalse(Files.exists(dir.resolve("silero_vad.onnx.part")));
+      assertNoPartLeft(dir);
     });
   }
 

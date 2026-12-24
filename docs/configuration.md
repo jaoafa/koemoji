@@ -38,8 +38,8 @@ koemoji の設定は環境変数で行います。この文書に、すべての
 モデルは `./data/models` に置かれ、キャッシュされます。
 
 - **起動時**: 取得するのは Silero VAD と、設定したエンジンのモデルだけです。`MODE=all` では両方を取得します。`MODE=capture` は VAD だけ、`MODE=worker` は `WORKER_ENGINES` のエンジンだけです。ほかのエンジンのモデルは、そのエンジンを設定して起動したときに取得されます。
-- **事前の取得**: `scripts/download-models.sh` を引数なしで実行すると、Silero VAD と、`sensevoice`、`reazon-ja-en`、`reazon-ja`、`qwen3-asr`、`whisper-small` の 5 エンジンを取得します。エンジン名を引数に渡すと、そのエンジンだけを取得します(例: `scripts/download-models.sh sensevoice reazon-ja`)。
-- **検証**: 起動時の取得も `scripts/download-models.sh` も、`app/src/main/resources/models.tsv` に固定した SHA-256 と一致したものだけをキャッシュに置きます。応答が止まったとき(接続は 30 秒、読み取りは 60 秒)や、途中で切れたとき、ハッシュが一致しないときは、エラーで終了します。`models.tsv` はエンジン名、展開先、アーカイブ名、ハッシュの対応表です。
+- **事前の取得**: `docker compose run --rm --no-deps koemoji download-models` を実行すると、`MODE` と `ASR_ENGINES`(`MODE=worker` では `WORKER_ENGINES`)の設定が使うモデルを取得して終了します。Discord には接続せず、キューの DB にも触れません。失敗すると 0 以外で終了します。
+- **検証**: 起動時の取得も `download-models` も、`app/src/main/resources/models.tsv` に固定した SHA-256 と一致したものだけをキャッシュに置きます。取得した版のハッシュはモデルの横の `.sha256` に記録し、`models.tsv` が変わったモデルは取り直します。応答が止まったとき(接続は 30 秒、読み取りは 60 秒)や、途中で切れたとき、ハッシュが一致しないときは、エラーで終了します。`models.tsv` はエンジン名、展開先、アーカイブ名、ハッシュの対応表です。
 
 ## Azure MAI-Transcribe-2-Streaming
 
@@ -64,7 +64,7 @@ koemoji の設定は環境変数で行います。この文書に、すべての
 
 | 変数 | 既定値 | 説明 |
 |---|---|---|
-| `ASR_PAD_MS` | `0` | ASR に渡す音声の前後に足す無音の長さ(同梱の `compose.yaml` は `300` に固定しています)。全エンジンの既定で、エンジン別に変えるには `ASR_PAD_MS_BY_ENGINE` を使います |
+| `ASR_PAD_MS` | `0` | ASR に渡す音声の前後に足す無音の長さ(同梱の `compose.yaml` は `300` に固定しています)。全エンジンの既定で、エンジン別に変えるには `ASR_PAD_MS_BY_ENGINE` を使います。長い発話では、入力が 30 秒を超えない分だけ足します |
 | `ASR_PAD_MS_BY_ENGINE` | (空) | エンジン別のパディング(ミリ秒)。`name:ms` のカンマ区切りで、例は `sensevoice:0,reazon-ja:600`。指定のないエンジンは `ASR_PAD_MS` を使います |
 | `ASR_NORMALIZE_ENGINES` | (空) | 音量正規化を有効にするエンジン(カンマ区切り)。空なら全エンジンで無効です |
 | `ASR_NORMALIZE_TARGET_DBFS` | `-20` | 正規化の目標 RMS(dBFS) |
@@ -84,7 +84,7 @@ koemoji の設定は環境変数で行います。この文書に、すべての
 | `VAD_THRESHOLD` | `0.5` | Silero の発話確率のしきい値(0 以上 1 以下) |
 | `VAD_START_MS` / `VAD_END_SILENCE_MS` / `VAD_PREROLL_MS` | `96` / `1000` / `320` | 発話開始とみなす連続長、発話終了とみなす無音長、開始検出より前に残しておく音声の長さ(`VAD_END_SILENCE_MS` は 1 以上、`VAD_START_MS` と `VAD_PREROLL_MS` は 0 以上) |
 | `MIN_UTTERANCE_MS` | `300` | これより短い発話は捨てます(0 以上。`0` で捨てません)。ただし partial をすでに登録した発話は、短くても final で閉じます |
-| `AUDIO_TTL_MIN` / `FAILED_AUDIO_TTL_MIN` | `30` / `1440` | すべての final が確定してから、音声を削除するまでの時間 |
+| `AUDIO_TTL_MIN` / `FAILED_AUDIO_TTL_MIN` | `30` / `1440` | すべての final が確定してから、音声を削除するまでの時間。`FAILED_AUDIO_TTL_MIN` は正の値を指定します |
 | `RETRY_MAX` / `RETRY_BACKOFF_MS` | `5` / `2000` | final ジョブの再試行回数(0 以上。`0` で再試行しません)と、指数バックオフの基準時間 |
 
 ASR に渡す前の音声には、正規化、パディングの順に処理を適用します。partial と final のどちらにも同じ処理がかかります。RMS が `ASR_NORMALIZE_SILENCE_DBFS`(既定 -60 dBFS)未満の音声は、ノイズから誤った文字が出るのを避けるため、正規化しても増幅しません。

@@ -1,12 +1,20 @@
-FROM maven:3.10.3-eclipse-temurin-25@sha256:76d19431f9ac48f100fc7b0ba10590c643816dfbe302edc8edeca954c4772cbd AS build
+FROM maven:3.10.3-eclipse-temurin-25@sha256:76d19431f9ac48f100fc7b0ba10590c643816dfbe302edc8edeca954c4772cbd AS maven
+
+# sherpa の版だけを取り出す。ほかの依存の版が変わっても、ネイティブビルドの層のキャッシュを保つため
+FROM maven AS sherpa-version
+COPY pom.xml .
+RUN sed -n 's:.*<sherpa.version>\(.*\)</sherpa.version>.*:\1:p' pom.xml > /sherpa-version
+
+FROM maven AS build
 WORKDIR /src
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake git \
     && rm -rf /var/lib/apt/lists/*
-COPY pom.xml .
 COPY scripts/install-sherpa.sh scripts/install-sherpa.sh
 COPY patches/sherpa-confidence.patch patches/sherpa-confidence.patch
-RUN scripts/install-sherpa.sh
+COPY --from=sherpa-version /sherpa-version .
+RUN SHERPA_VERSION="$(cat sherpa-version)" scripts/install-sherpa.sh
+COPY pom.xml .
 COPY app/pom.xml app/pom.xml
 RUN mvn -q -B -pl app -am dependency:go-offline
 COPY app/src app/src

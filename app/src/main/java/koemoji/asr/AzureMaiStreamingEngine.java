@@ -13,6 +13,7 @@ import java.util.Base64;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -32,7 +33,7 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
   private static final long SESSION_MAX_MS = 55 * 60_000L;  // サービス側の上限は 1 時間
   private static final long DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
   private static final long DEFAULT_FINAL_TIMEOUT_MS = 30_000;
-  private static final int MAX_ACTIVE_UTTERANCES = 8;
+  private static final int MAX_ACTIVE_UTTERANCES = 32;
   private static final int MAX_IDLE_SESSIONS = 4;
 
   /** 接続を張って、イベントを受けるリスナーを登録する。テストが偽の接続を差し込むための口。 */
@@ -52,6 +53,7 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
     @Override public void close(Session s) { s.close(); }
   }, MAX_ACTIVE_UTTERANCES, MAX_IDLE_SESSIONS);
   private long unnamedUtterances;
+  private boolean reusedSession;
 
   public AzureMaiStreamingEngine(Config c) { this(c, System::getenv); }
 
@@ -94,30 +96,37 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
     return URI.create("wss://" + u.getRawAuthority() + "/mai/v1/realtime?intent=transcription");
   }
 
-  @Override public Capabilities capabilities() { return new Capabilities(NAME, true, MAX_INPUT_SECONDS, true); }
+  @Override public Capabilities capabilities() { return new Capabilities(NAME, true); }
 
-  @Override public Result recognizePartial(float[] s) { return recognizePartial(null, s); }
-  @Override public Result recognizeFinal(float[] s) { return recognizeFinal(null, s); }
-
-  @Override public Result recognizePartial(String utt, float[] samples) { return run(utt, samples, false); }
-  @Override public Result recognizeFinal(String utt, float[] samples) { return run(utt, samples, true); }
-
-  private Result run(String utt, float[] samples, boolean fin) {
+  @Override public Result recognize(String utt, float[] samples, boolean fin) {
     // utt が null(replay など)の入力は続きではないので、毎回別の発話として扱い、終わったら捨てる
     String key = utt != null ? utt : "unnamed-" + unnamedUtterances++;
     try {
-      return attempt(key, samples, fin);
-    } catch (Exception first) {
-      log.warn("{} session failed; reconnecting and retrying once: {}", NAME, first.toString());
-      sessions.discard(key);
-      sessions.dropIdle();
+      reusedSession = false;
       try {
         return attempt(key, samples, fin);
-      } catch (Exception second) {
+      } catch (InterruptedException e) {
+        throw e;
+      } catch (Exception first) {
         sessions.discard(key);
-        second.addSuppressed(first);
-        throw second instanceof RuntimeException r ? r : new IllegalStateException(second);
+        sessions.dropIdle();
+        // 接続し直して直る見込みがあるのは、使い回した接続が切れていた場合だけ。それ以外はジョブの再試行に任せ、ワーカーを長く塞がない
+        if (!reusedSession || first instanceof TimeoutException) throw first;
+        log.warn("{} session failed; reconnecting and retrying once: {}", NAME, first.toString());
+        try {
+          return attempt(key, samples, fin);
+        } catch (Exception second) {
+          second.addSuppressed(first);
+          throw second;
+        }
       }
+    } catch (InterruptedException e) {
+      sessions.discard(key);
+      Thread.currentThread().interrupt();
+      throw new IllegalStateException(NAME + " was interrupted", e);
+    } catch (Exception e) {
+      sessions.discard(key);
+      throw e instanceof RuntimeException r ? r : new IllegalStateException(e);
     } finally {
       if (utt == null) sessions.discard(key);
     }
@@ -126,6 +135,8 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
   private Result attempt(String key, float[] samples, boolean fin) throws Exception {
     var slot = sessions.checkout(key, samples.length);
     Session session = slot.session;
+    reusedSession = session.used;
+    session.used = true;
     session.begin(slot.sent == 0);
 
     for (long i = slot.sent; i < samples.length; i += CHUNK_SAMPLES) {
@@ -146,7 +157,13 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
 
   private Session open() throws Exception {
     var s = new Session(connectTimeoutMs);
-    s.ws = connector.connect(s).get(connectTimeoutMs, TimeUnit.MILLISECONDS);
+    var connecting = connector.connect(s);
+    try {
+      s.ws = connecting.get(connectTimeoutMs, TimeUnit.MILLISECONDS);
+    } catch (InterruptedException | TimeoutException e) {
+      connecting.thenAccept(WebSocket::abort);  // 待つのをやめた後に成立した接続を残さない
+      throw e;
+    }
     try {
       s.created.get(connectTimeoutMs, TimeUnit.MILLISECONDS);
       var transcription = DataObject.empty().put("model", deployment);
@@ -180,6 +197,7 @@ public final class AzureMaiStreamingEngine implements AsrEngine {
   static final class Session implements WebSocket.Listener {
     final CompletableFuture<Void> created = new CompletableFuture<>(), updated = new CompletableFuture<>();
     WebSocket ws;
+    boolean used;
     private final long sendTimeoutMs;
     private final long openedAt = System.currentTimeMillis();
     private final StringBuilder frame = new StringBuilder();

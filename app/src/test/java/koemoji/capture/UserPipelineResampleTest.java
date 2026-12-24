@@ -24,7 +24,7 @@ class UserPipelineResampleTest {
   private long frame;
 
   @BeforeEach void setUp() throws Exception {
-    var tmp = Files.createTempDirectory("cwresample");
+    var tmp = koemoji.TestDirs.create("cwresample");
     var env = Map.of("AUDIO_DIR", tmp.resolve("audio").toString(), "QUEUE_DB", tmp.resolve("q.db").toString(), "ASR_ENGINES", "a");
     var c = Config.of(env::get);
     Files.createDirectories(c.audioDir());

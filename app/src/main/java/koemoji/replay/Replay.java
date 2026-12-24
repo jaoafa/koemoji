@@ -1,5 +1,6 @@
 package koemoji.replay;
 
+import koemoji.TextDiff;
 import koemoji.Config;
 import koemoji.asr.AsrEngine;
 import koemoji.asr.AsrEngine.Result;
@@ -87,7 +88,8 @@ public final class Replay {
       }
     var confidences = new LinkedHashMap<String, Map<String, Result>>();
     conditions.forEach(c -> confidences.put(c.name(), new HashMap<>()));
-    for (String engine : args.engines()) recognize(args, env, factory, engine, conditions, replayed, texts, confidences, err);
+    var failures = new ArrayList<String>();
+    for (String engine : args.engines()) recognize(args, env, factory, engine, conditions, replayed, texts, confidences, failures, err);
 
     var norm = new HashMap<String, Map<String, String>>();
     texts.forEach((name, byId) -> {
@@ -101,6 +103,7 @@ public final class Replay {
     summary.append("# replay summary\n\n");
     summary.append("- audio dir: ").append(args.audioDir()).append('\n');
     summary.append(f("- utterances: targets=%d, replayed=%d, skipped=%d (%s)\n", targets.size(), replayed.size(), skipped, breakdown));
+    if (!failures.isEmpty()) summary.append(f("- failed recognitions: %d\n", failures.size()));
     summary.append("\n## Conditions\n\n| # | condition |\n|---|---|\n");
     for (int i = 0; i < names.size(); i++) summary.append(f("| %d | %s |\n", i + 1, names.get(i)));
 
@@ -175,37 +178,54 @@ public final class Replay {
     Files.writeString(args.outDir().resolve("utterances.tsv"), utterances, StandardCharsets.UTF_8);
     Files.writeString(args.outDir().resolve("disagreements.tsv"), disagreements, StandardCharsets.UTF_8);
     stdout.print(summary);
+    if (!failures.isEmpty())
+      throw new IllegalStateException(failures.size() + " recognitions failed; the results cover only the successful ones");
   }
 
   private static void recognize(ReplayArgs args, Function<String, String> env, EngineFactory factory, String engine,
                                 List<Condition> conditions, List<Utterance> replayed, Map<String, Map<String, String>> texts,
-                                Map<String, Map<String, Result>> confidences, PrintStream err) {
+                                Map<String, Map<String, Result>> confidences, List<String> failures, PrintStream err) {
     var mine = conditions.stream().filter(c -> !c.saved() && c.engine().equals(engine)).toList();
     var configs = new HashMap<String, Config>();
     mine.forEach(c -> configs.put(c.name(), ReplayArgs.conditionConfig(env, c)));
     try (AsrEngine asr = create(factory, engine, env)) {
       int done = 0;
       for (Utterance u : replayed) {
-        float[] samples = readAudio(args, u);
+        float[] samples;
+        try {
+          samples = readAudio(args, u);
+        } catch (IllegalStateException e) {
+          failures.add(e.getMessage());
+          err.println(e.getMessage());
+          continue;
+        }
         for (Condition c : mine) {
           try {
             Result result = Worker.recognize(asr, samples, configs.get(c.name()), engine, true);
             texts.get(c.name()).put(u.id(), result.text());
             confidences.get(c.name()).put(u.id(), result);
           } catch (RuntimeException e) {
-            throw new IllegalStateException("Recognition failed for utterance " + u.id() + " under " + c.name() + ": " + e, e);
+            failures.add("Recognition failed for utterance " + u.id() + " under " + c.name() + ": " + e);
+            err.println(failures.getLast());
           }
         }
         if (++done % PROGRESS_EVERY == 0) err.println(engine + ": " + done + "/" + replayed.size());
       }
+    } catch (EngineUnavailableException e) {
+      failures.add(e.getMessage());
+      err.println(e.getMessage());
     }
+  }
+
+  private static final class EngineUnavailableException extends IllegalStateException {
+    EngineUnavailableException(String message, Throwable cause) { super(message, cause); }
   }
 
   private static AsrEngine create(EngineFactory factory, String engine, Function<String, String> env) {
     try {
       return factory.create(engine, ReplayArgs.engineConfig(env, engine));
     } catch (Exception e) {
-      throw new IllegalStateException("Cannot create engine " + engine + ": " + e, e);
+      throw new EngineUnavailableException("Cannot create engine " + engine + ": " + e, e);
     }
   }
 

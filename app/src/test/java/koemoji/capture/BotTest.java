@@ -71,7 +71,7 @@ class BotTest {
   }
 
   private static Db newDb() throws Exception {
-    var tmp = Files.createTempDirectory("cwbot");
+    var tmp = koemoji.TestDirs.create("cwbot");
     return new Db(Config.of(Map.of("AUDIO_DIR", tmp.resolve("audio").toString(), "QUEUE_DB", tmp.resolve("q.db").toString())::get));
   }
 

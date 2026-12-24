@@ -1,4 +1,4 @@
-package koemoji.replay;
+package koemoji;
 
 import static org.junit.jupiter.api.Assertions.*;
 

@@ -11,7 +11,7 @@ import java.util.regex.Pattern;
 
 /**
  * エンジン名、展開先のディレクトリ名、アーカイブ名、アーカイブの SHA-256 の対応表 (models.tsv)。
- * scripts/download-models.sh も同じファイルを読む。SherpaEngine の初期化中に読まれるので、SherpaEngine を参照しない。
+ * SherpaEngine の初期化中に読まれるので、SherpaEngine を参照しない。
  */
 final class ModelTable {
   /** dir は MODELS_DIR 以下の名前、archive は .tar.bz2 の前の名前、sha256 はそのファイルのハッシュ。VAD 行 (name = vad) だけは単一ファイルで、dir と archive がファイル名。 */

@@ -41,7 +41,7 @@ class UserPipelineBoundaryTest {
   }
 
   private static Fixture fixture(Map<String, String> env, int leadingNonSpeech) throws Exception {
-    var tmp = Files.createTempDirectory("cwup-boundary");
+    var tmp = koemoji.TestDirs.create("cwup-boundary");
     var values = new HashMap<>(env);
     values.put("AUDIO_DIR", tmp.resolve("audio").toString());
     values.put("QUEUE_DB", tmp.resolve("q.db").toString());

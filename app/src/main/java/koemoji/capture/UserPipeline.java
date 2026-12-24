@@ -11,8 +11,12 @@ import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.Executor;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.LongSupplier;
@@ -31,6 +35,8 @@ public final class UserPipeline implements Closeable {
   private final Config c;
   private final Db db;
   private final LongSupplier clock;
+  /** DB への書き込みを順に実行する。音声受信スレッドを DB のロック待ちで止めないため。 */
+  private final Executor writer;
   private final BiConsumer<String, Long> onUtterance;
   private final VadDetector vad;
   private final float[] win = new float[WIN];
@@ -54,9 +60,10 @@ public final class UserPipeline implements Closeable {
   private String utt;
   private long utteranceStartedAtMs;
   private Path path;
-  private OutputStream out;
+  OutputStream out;
   private long bytes;
   private int rev;
+  private AtomicBoolean registered;
   private long lastAudioMs;
   private static final class Partial {
     long at;
@@ -74,8 +81,8 @@ public final class UserPipeline implements Closeable {
     this(c, db, name, onUtterance, silero(c));
   }
 
-  static UserPipeline withUtteranceStartTime(Config c, Db db, String name, long userId, BiConsumer<String, Long> onUtterance) {
-    return new UserPipeline(c, db, name, userId, onUtterance, silero(c), System::currentTimeMillis);
+  static UserPipeline withUtteranceStartTime(Config c, Db db, String name, long userId, BiConsumer<String, Long> onUtterance, Executor writer) {
+    return new UserPipeline(c, db, name, userId, onUtterance, silero(c), System::currentTimeMillis, writer);
   }
 
   UserPipeline(Config c, Db db, String name, Consumer<String> onUtterance, VadDetector vad) {
@@ -83,15 +90,15 @@ public final class UserPipeline implements Closeable {
   }
 
   UserPipeline(Config c, Db db, String name, Consumer<String> onUtterance, VadDetector vad, LongSupplier clock) {
-    this(c, db, name, null, (id, startedAtMs) -> onUtterance.accept(id), vad, clock);
+    this(c, db, name, null, (id, startedAtMs) -> onUtterance.accept(id), vad, clock, Runnable::run);
   }
 
   UserPipeline(Config c, Db db, String name, long userId, Consumer<String> onUtterance, VadDetector vad, LongSupplier clock) {
-    this(c, db, name, userId, (id, startedAtMs) -> onUtterance.accept(id), vad, clock);
+    this(c, db, name, userId, (id, startedAtMs) -> onUtterance.accept(id), vad, clock, Runnable::run);
   }
 
-  private UserPipeline(Config c, Db db, String name, Long userId, BiConsumer<String, Long> onUtterance, VadDetector vad, LongSupplier clock) {
-    this.name = name; this.userId = userId; this.c = c; this.db = db; this.onUtterance = onUtterance;
+  UserPipeline(Config c, Db db, String name, Long userId, BiConsumer<String, Long> onUtterance, VadDetector vad, LongSupplier clock, Executor writer) {
+    this.name = name; this.writer = writer; this.userId = userId; this.c = c; this.db = db; this.onUtterance = onUtterance;
     this.vad = vad; this.clock = clock;
   }
 
@@ -183,6 +190,7 @@ public final class UserPipeline implements Closeable {
     catch (IOException e) { log.warn("cannot create {}; dropping this utterance", p, e); return false; }
     utt = id; path = p; utteranceStartedAtMs = clock.getAsLong();
     bytes = 0; rev = 0; silenceRun = 0; speechRun = 0; driftMs = 0;
+    registered = new AtomicBoolean();
     partials.clear();
     return true;
   }
@@ -201,34 +209,28 @@ public final class UserPipeline implements Closeable {
    * ディスク障害時は、パケットのたびに失敗しないよう、書き込みをやめて次の発話を待つ。
    * partial をすでにキューへ登録していれば、書き出し済みの先頭部分に対する final で発話を閉じ、通常の経路で行とファイルを回収する。
    * 登録していなければ、ファイルを参照するものがないので削除する。
-   * @return final を登録できた(または登録するものがなかった)なら true
+   * @return final を登録できた(または登録するものがなかった)なら true になる
    */
-  private boolean abort(IOException e) {
+  private CompletableFuture<Boolean> abort(IOException e) {
     log.warn("utterance file failed; closing utterance {}", utt, e);
     try { out.close(); } catch (IOException ignored) {}
     try {
-      if (rev > 0) { bytes = flushedBytes(); enqueueAll(true); }
-      else path.toFile().delete();
-      return true;
-    } catch (RuntimeException ex) {
-      log.warn("could not enqueue a final for utterance {}", utt, ex);
-      return false;
+      if (rev > 0) { bytes = flushedBytes(); return enqueueAll(true); }
+      path.toFile().delete();
+      return CompletableFuture.completedFuture(true);
     } finally {
       utt = null; speechRun = 0;
       vad.reset();
     }
   }
 
-  /** @return この発話の final を登録できた(または登録するものがなかった)なら true */
-  private boolean finish() {
+  /** @return この発話の final を登録できた(または登録するものがなかった)なら true になる */
+  private CompletableFuture<Boolean> finish() {
     try { out.close(); } catch (IOException e) { return abort(e); }
     try {
-      if (bytes < c.minUtteranceMs() * 32L && rev == 0) path.toFile().delete();  // partial 登録済みなら、final で閉じないと表示側が待ち続ける
-      else enqueueAll(true);
-      return true;
-    } catch (RuntimeException e) {
-      log.warn("enqueue failed; dropping utterance {}", utt, e);
-      return false;
+      if (bytes >= c.minUtteranceMs() * 32L || rev > 0) return enqueueAll(true);  // partial 登録済みなら、final で閉じないと表示側が待ち続ける
+      path.toFile().delete();
+      return CompletableFuture.completedFuture(true);
     } finally {
       utt = null; speechRun = 0;
       vad.reset();
@@ -236,15 +238,29 @@ public final class UserPipeline implements Closeable {
   }
 
   /** 設定されたエンジンごとに 1 つずつジョブを登録する(エンジン間の比較用)。リビジョンはエンジン間で共通。 */
-  private void enqueueAll(boolean fin) {
+  private CompletableFuture<Boolean> enqueueAll(boolean fin) {
     if (fin) log.info("utterance {} user {} audio_ms={} est_lost_ms={}", utt, name, bytes / 32, driftMs);
-    int revision = nextRevision();
-    for (String e : c.engines()) db.enqueue(utt, revision, fin, path.toString(), bytes, e, userId);
+    return submit(fin, c.engines());
   }
 
-  private int nextRevision() {
-    if (rev == 0) onUtterance.accept(utt, utteranceStartedAtMs);  // 最初のジョブを登録する直前に 1 回だけ、発話を通知する
-    return ++rev;
+  private CompletableFuture<Boolean> submit(boolean fin, List<String> engines) {
+    String id = utt, file = path.toString();
+    long length = bytes, startedAtMs = utteranceStartedAtMs;
+    int revision = ++rev;
+    AtomicBoolean done = registered;
+    return CompletableFuture.supplyAsync(() -> {
+      try {
+        if (!done.get()) {  // ジョブより先に発話を通知する。失敗したら次のリビジョンでやり直す
+          onUtterance.accept(id, startedAtMs);
+          done.set(true);
+        }
+        db.enqueueAll(id, revision, fin, file, length, engines, userId);
+        return true;
+      } catch (RuntimeException e) {
+        log.warn("enqueue failed; dropping utterance {} revision {}", id, revision, e);
+        return false;
+      }
+    }, writer);
   }
 
   /** どれかのエンジンへ partial を登録した時点までのバイト数の最大値。そこまでは書き出し済みなので、書き込み失敗時の final はこの長さで閉じてよい。 */
@@ -266,7 +282,7 @@ public final class UserPipeline implements Closeable {
         flushed = true;
       }
       state.at = now; state.bytes = bytes;
-      db.enqueue(utt, nextRevision(), false, path.toString(), bytes, e, userId);
+      submit(false, List.of(e));
     }
   }
 
@@ -283,7 +299,7 @@ public final class UserPipeline implements Closeable {
   synchronized boolean closeForDrain() {
     if (closed) return true;
     closed = true;
-    try { return utt == null || finish(); }
+    try { return utt == null || finish().join(); }
     finally { vad.release(); }
   }
 

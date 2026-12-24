@@ -22,7 +22,7 @@ class UserPipelineTest {
 
   @BeforeEach void setUp() throws Exception {
     ModelFixtures.vad();
-    var tmp = Files.createTempDirectory("cwup");
+    var tmp = koemoji.TestDirs.create("cwup");
     var env = Map.of("AUDIO_DIR", tmp.resolve("audio").toString(), "QUEUE_DB", tmp.resolve("q.db").toString(), "ASR_ENGINES", "a,b");
     var c = Config.of(env::get);
     Files.createDirectories(c.audioDir());
@@ -76,7 +76,7 @@ class UserPipelineTest {
 
   @Test void unwritableAudioDirDropsUtterancesWithoutBreakingThePipeline() throws Exception {
     p.close();
-    var env = Map.of("AUDIO_DIR", Files.createTempDirectory("cwup").resolve("missing").toString(), "ASR_ENGINES", "a");
+    var env = Map.of("AUDIO_DIR", koemoji.TestDirs.create("cwup").resolve("missing").toString(), "ASR_ENGINES", "a");
     p = new UserPipeline(Config.of(env::get), db, "u", utts::add);
     assertDoesNotThrow(() -> feed(wav()));
     p.close();

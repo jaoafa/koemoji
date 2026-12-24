@@ -1,0 +1,7 @@
+<configuration>
+  <!-- 失敗の経路を通すテストがスタックトレースを大量に出すので、例外は 1 行にする -->
+  <appender name="STDOUT" class="ch.qos.logback.core.ConsoleAppender">
+    <encoder><pattern>%d{HH:mm:ss.SSS} %-5level [%thread] %logger{20} - %msg%n%ex{short}</pattern></encoder>
+  </appender>
+  <root level="INFO"><appender-ref ref="STDOUT"/></root>
+</configuration>

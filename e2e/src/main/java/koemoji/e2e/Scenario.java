@@ -6,7 +6,7 @@ import java.time.Instant;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
-/** シナリオの手順 1〜5 と、手順 6 の発話側の退出。koemoji の起動、停止、停止後の確認は e2e/run.sh が行う。待ち時間と回数は PoC の実測で見直す。 */
+/** シナリオの手順 1〜5 と、手順 6 の発話側の退出。koemoji の起動、停止、停止後の確認は e2e/run.sh が行う。koemoji は Bot の入退室では移動しないので、追従は BotVoiceTest が確かめる。 */
 final class Scenario {
   private static final Logger log = LoggerFactory.getLogger(Scenario.class);
 
@@ -14,7 +14,7 @@ final class Scenario {
   static final Duration KOEMOJI_JOINS = Duration.ofSeconds(60);
   static final Duration TRANSCRIPT = Duration.ofSeconds(90);
   static final Duration CONNECT = Duration.ofSeconds(30);
-  /** DAVE の epoch 遷移の完了をイベントで検出できるかは PoC で調べる。それまでは、接続完了の後に固定時間だけ待つ。 */
+  /** DAVE の epoch 遷移の完了は検出していないので、接続完了の後に固定時間だけ待つ。 */
   static final Duration EPOCH_SETTLE = Duration.ofSeconds(5);
   static final Duration HOLD = Duration.ofSeconds(10);
   static final int REJOIN_COUNT = 3;

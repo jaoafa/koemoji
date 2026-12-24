@@ -32,16 +32,15 @@ class ReplayTest {
   ByteArrayOutputStream stdout, stderr;
 
   /** パディングで長さ、正規化で最大振幅が変わるので、条件ごとに違う文字列を返す。 */
-  static final class DummyEngine implements AsrEngine {
+  static class DummyEngine implements AsrEngine {
     final List<Integer> seen = new ArrayList<>();
     boolean closed;
     final boolean failing;
 
     DummyEngine(boolean failing) { this.failing = failing; }
 
-    @Override public Capabilities capabilities() { return new Capabilities("dummy", false, 30, false); }
-    @Override public Result recognizePartial(float[] samples) { throw new UnsupportedOperationException(); }
-    @Override public Result recognizeFinal(float[] samples) {
+    @Override public Capabilities capabilities() { return new Capabilities("dummy", false); }
+    @Override public Result recognize(String utteranceId, float[] samples, boolean isFinal) {
       if (failing) throw new IllegalStateException("boom");
       seen.add(samples.length);
       float max = 0;
@@ -97,6 +96,33 @@ class ReplayTest {
     write("u1", pcm(32, QUARTER));
     write("u2", pcm(32, HALF));
     write("u3", pcm(32, THREE_QUARTERS));
+  }
+
+  @Test void anEngineThatCannotBeCreatedKeepsTheResultsOfTheOthers() throws Exception {
+    threeUtterances();
+    var working = new Factory(false);
+    Replay.EngineFactory factory = (engine, c) -> {
+      if (engine.equals("parakeet-ja")) throw new IllegalStateException("no model");
+      return working.create(engine, c);
+    };
+    assertEquals(1, run(factory, Map.of(), "--engines", "sensevoice,parakeet-ja", "--pad-ms", "0", "--normalize", "off"));
+    assertTrue(read("utterances.tsv").contains("sensevoice/pad0/normoff"), read("utterances.tsv"));
+    assertTrue(stderr().contains("Cannot create engine parakeet-ja"), stderr());
+    assertTrue(stdout().contains("- failed recognitions: 1\n"), stdout());
+  }
+
+  @Test void audioThatCannotBeReadDoesNotLoseTheOtherResults() throws Exception {
+    threeUtterances();
+    Replay.EngineFactory factory = (engine, c) -> new DummyEngine(false) {
+      @Override public Result recognize(String utteranceId, float[] samples, boolean isFinal) {
+        try { Files.deleteIfExists(audio.resolve("u2.pcm")); }
+        catch (java.io.IOException e) { throw new java.io.UncheckedIOException(e); }
+        return super.recognize(utteranceId, samples, isFinal);
+      }
+    };
+    assertEquals(1, run(factory, Map.of(), "--engines", "sensevoice", "--pad-ms", "0", "--normalize", "off"));
+    assertTrue(stderr().contains("Cannot read audio of utterance u2"), stderr());
+    assertTrue(read("utterances.tsv").contains("u3\t"), read("utterances.tsv"));
   }
 
   @Test void discardsNearSilentUtterancesUnlessThePeakThresholdIsZero() throws Exception {
@@ -177,9 +203,8 @@ class ReplayTest {
     write("u1", pcm(32, QUARTER));
     write("u2", pcm(32, HALF));
     Replay.EngineFactory factory = (engine, c) -> new AsrEngine() {
-      @Override public Capabilities capabilities() { return new Capabilities("dummy", false, 30, false); }
-      @Override public Result recognizePartial(float[] samples) { throw new UnsupportedOperationException(); }
-      @Override public Result recognizeFinal(float[] samples) {
+      @Override public Capabilities capabilities() { return new Capabilities("dummy", false); }
+      @Override public Result recognize(String utteranceId, float[] samples, boolean isFinal) {
         return samples[0] == 0.25f ? new Result("あ", -1.5, 3) : new Result("い", 0, 0);
       }
       @Override public void close() {}
@@ -322,11 +347,12 @@ class ReplayTest {
     assertFalse(Files.exists(out));  // 認識に進む前の入力エラーでは、出力先を作らない
   }
 
-  @Test void anEngineFailureStopsTheRunAndNamesTheUtteranceAndCondition() throws Exception {
+  @Test void anEngineFailureIsReportedPerUtteranceAndTheSummaryIsStillWritten() throws Exception {
     threeUtterances();
     assertEquals(1, run(new Factory(true), Map.of(), "--engines", "sensevoice", "--pad-ms", "0", "--normalize", "off"));
     assertTrue(stderr().contains("u1") && stderr().contains("sensevoice/pad0/normoff") && stderr().contains("boom"), stderr());
-    try (Stream<Path> files = Files.list(out)) { assertEquals(List.of(), files.toList()); }
+    assertTrue(stderr().contains("u2") && stderr().contains("3 recognitions failed"), stderr());
+    assertTrue(Files.readString(out.resolve("summary.md")).contains("- failed recognitions: 3\n"));
   }
 
   @Test void anUnwritableOutputDirectoryFailsBeforeRecognition() throws Exception {

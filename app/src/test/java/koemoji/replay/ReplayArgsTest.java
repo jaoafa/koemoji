@@ -139,6 +139,11 @@ class ReplayArgsTest {
         "saved/sensevoice", "saved/reazon-ja"), names(a, Map.of()));
   }
 
+  @Test void theStreamingEngineHasOneConditionBecausePreprocessingDoesNotApply() {
+    var a = ReplayArgs.parse(withAudio("--engines", "azure-mai-transcribe-2", "--pad-ms", "0,300", "--normalize", "off,on"));
+    assertEquals(List.of("azure-mai-transcribe-2/pad0/normoff"), names(a, Map.of()));
+  }
+
   @Test void conditionsFollowTheOrderOfTheGivenValues() {
     var a = ReplayArgs.parse(withAudio("--engines", "reazon-ja,sensevoice", "--pad-ms", "300,0", "--normalize", "on"));
     assertEquals(List.of("reazon-ja/pad300/normon", "reazon-ja/pad0/normon", "sensevoice/pad300/normon", "sensevoice/pad0/normon"),

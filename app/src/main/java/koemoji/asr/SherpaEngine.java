@@ -86,9 +86,8 @@ public final class SherpaEngine implements AsrEngine {
     throw new IllegalStateException("No " + glob + " in " + dir);
   }
 
-  @Override public Capabilities capabilities() { return new Capabilities(name, false, MAX_INPUT_SECONDS, true); }
-  @Override public Result recognizePartial(float[] s) { return run(s); }
-  @Override public Result recognizeFinal(float[] s) { return run(s); }
+  @Override public Capabilities capabilities() { return new Capabilities(name, false); }
+  @Override public Result recognize(String utteranceId, float[] samples, boolean isFinal) { return run(samples); }
 
   private Result run(float[] samples) {
     OfflineStream st = rec.createStream();

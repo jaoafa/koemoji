@@ -12,6 +12,8 @@ import koemoji.replay.Replay;
 public final class Main {
   private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(Main.class);
 
+  private static final String DOWNLOAD_MODELS = "download-models";
+
   /** 起動に成功したサービス。capture または worker を動かさないプロセスでは、対応するものが null。 */
   record Started(Bot bot, Worker worker) {}
 
@@ -20,6 +22,10 @@ public final class Main {
     if (error != null) {
       System.err.println(error);
       System.exit(2);
+    }
+    if (args.length > 0 && args[0].equals(DOWNLOAD_MODELS)) {
+      downloadModels();
+      return;
     }
     if (args.length > 0) {
       Replay.main(java.util.Arrays.copyOfRange(args, 1, args.length));
@@ -33,6 +39,19 @@ public final class Main {
       System.exit(1);
     }
     Thread.currentThread().join();
+  }
+
+  /** 設定が使うモデルを取得して終了する。Discord にも DB にも触れない。 */
+  private static void downloadModels() {
+    try {
+      Config c = Config.fromEnv();
+      validate(c);
+      Models.ensure(c);
+    } catch (Throwable t) {
+      log.error("model download failed", t);
+      System.exit(1);
+    }
+    System.exit(0);
   }
 
   private static void run() throws Exception {
@@ -52,8 +71,13 @@ public final class Main {
       return bot;
     });
     Bot bot = started.bot();
-    if (bot != null) Runtime.getRuntime().addShutdownHook(new Thread(bot::stop, "shutdown"));
+    addShutdownHooks(db, bot, started.worker(), Runtime.getRuntime()::addShutdownHook);
     if (c.healthPort() > 0) new Ops(c, db, () -> bot != null && bot.connected(), new UpdateDrain(db, bot, started.worker()));
+  }
+
+  static void addShutdownHooks(Db db, Bot bot, Worker worker, java.util.function.Consumer<Thread> register) {
+    if (bot != null) register.accept(new Thread(bot::stop, "shutdown"));
+    if (worker != null) register.accept(new Thread(() -> worker.shutdown(db), "worker-shutdown"));
   }
 
   /** worker を Bot より先に起動する。worker の初期化に失敗したときに、処理するものがないまま Bot だけが VC に残らないようにするため。 */
@@ -64,7 +88,8 @@ public final class Main {
   }
 
   static String subcommandError(String[] args) {
-    return args.length == 0 || args[0].equals("replay") ? null : "Unknown subcommand: " + args[0] + " (known: replay)";
+    if (args.length == 0 || args[0].equals("replay") || args.length == 1 && args[0].equals(DOWNLOAD_MODELS)) return null;
+    return "Unknown subcommand: " + String.join(" ", args) + " (known: replay, " + DOWNLOAD_MODELS + ")";
   }
 
   /** 黙って何もしない、またはジョブが取り残される設定を、起動時に弾く。不正な MODE、空または未知のエンジン、ローカルの worker が担当しないエンジンが対象。 */
@@ -94,6 +119,9 @@ public final class Main {
       throw new IllegalStateException("VAD_THRESHOLD must be a finite number in [0, 1]: " + c.vadThreshold());
     requirePositive("PARTIAL_INTERVAL_MS", c.partialMs());
     requirePositive("ASR_THREADS", c.asrThreads());
+    requireNotNegative("AUDIO_TTL_MIN", c.audioTtlMin());
+    requirePositive("FAILED_AUDIO_TTL_MIN", c.failedAudioTtlMin());
+    requireNotNegative("RETRY_BACKOFF_MS", c.retryBackoffMs());
     requireNotNegative("RETRY_MAX", c.retryMax());
     requireNotNegative("VAD_START_MS", c.vadStartMs());
     requireNotNegative("MIN_UTTERANCE_MS", c.minUtteranceMs());

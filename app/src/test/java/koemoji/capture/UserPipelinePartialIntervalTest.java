@@ -19,16 +19,17 @@ class UserPipelinePartialIntervalTest {
   private final List<String> utts = new ArrayList<>();
   private Db db;
   private UserPipeline p;
+  private java.util.function.Consumer<String> onUtterance = utts::add;
 
   private void start(Map<String, String> extra) throws Exception {
-    var tmp = Files.createTempDirectory("cwpartial");
+    var tmp = koemoji.TestDirs.create("cwpartial");
     var env = new java.util.HashMap<>(Map.of("AUDIO_DIR", tmp.resolve("audio").toString(), "QUEUE_DB", tmp.resolve("q.db").toString(),
         "ASR_ENGINES", "a,b"));
     env.putAll(extra);
     var c = Config.of(env::get);
     Files.createDirectories(c.audioDir());
     db = new Db(c);
-    p = new UserPipeline(c, db, "u", utts::add, new UserPipeline.VadDetector() {
+    p = new UserPipeline(c, db, "u", onUtterance, new UserPipeline.VadDetector() {
       @Override public float compute(float[] samples) { return 1f; }
       @Override public void reset() {}
       @Override public void release() {}
@@ -45,6 +46,20 @@ class UserPipelinePartialIntervalTest {
 
   private long jobs(String engine) {
     return db.counts().entrySet().stream().filter(e -> e.getKey().startsWith(engine + "|")).mapToLong(Map.Entry::getValue).sum();
+  }
+
+  @Test void aFailedRegistrationIsRetriedOnTheNextRevision() throws Exception {
+    var attempts = new java.util.concurrent.atomic.AtomicInteger();
+    onUtterance = id -> {
+      if (attempts.incrementAndGet() == 1) throw new IllegalStateException("database is locked");
+      utts.add(id);
+    };
+    start(Map.of());
+
+    speak(10);
+
+    assertEquals(1, utts.size());
+    assertEquals(2, attempts.get());
   }
 
   @Test void eachEngineGetsPartialsAtItsOwnInterval() throws Exception {

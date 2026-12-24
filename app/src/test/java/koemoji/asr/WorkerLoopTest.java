@@ -34,14 +34,13 @@ class WorkerLoopTest {
   private final CountDownLatch release = new CountDownLatch(1);
 
   private final AsrEngine engine = new AsrEngine() {
-    @Override public Capabilities capabilities() { return new Capabilities(ENGINE, false, 30, true); }
-    @Override public Result recognizePartial(float[] samples) { return recognizeFinal(samples); }
-    @Override public Result recognizeFinal(float[] samples) { calls.incrementAndGet(); return recognizer.apply(samples); }
+    @Override public Capabilities capabilities() { return new Capabilities(ENGINE, false); }
+    @Override public Result recognize(String utteranceId, float[] samples, boolean isFinal) { calls.incrementAndGet(); return recognizer.apply(samples); }
     @Override public void close() {}
   };
 
   @BeforeEach void setUp() throws Exception {
-    dir = Files.createTempDirectory("cwworker");
+    dir = koemoji.TestDirs.create("cwworker");
     c = Config.of(Map.of("AUDIO_DIR", dir.resolve("audio").toString(), "QUEUE_DB", dir.resolve("q.db").toString(),
         "WORKER_ENGINES", ENGINE, "ASR_ENGINES", ENGINE, "RETRY_MAX", "2", "RETRY_BACKOFF_MS", "1")::get);
     Files.createDirectories(c.audioDir());
@@ -119,7 +118,7 @@ class WorkerLoopTest {
       return new AsrEngine.Result("done", 0, 0);
     };
     var worker = startWorker();
-    assertTrue(worker.isIdle());
+    await(worker::isIdle);  // 空のキューの claim 中は、一瞬だけ idle でなくなる
     enqueueFinal("u1");
     assertTrue(started.await(10, TimeUnit.SECONDS));
     assertFalse(worker.isIdle());
@@ -201,5 +200,34 @@ class WorkerLoopTest {
     assertFalse(Files.exists(orphan));
     assertTrue(Files.exists(fresh));
     assertTrue(Files.exists(Path.of(referenced)));
+  }
+
+  @Test void aResultThatCannotBeSavedIsNotRecognizedAgain() throws Exception {
+    sql("CREATE TRIGGER busy BEFORE UPDATE ON jobs WHEN NEW.status='completed' BEGIN SELECT RAISE(ABORT, 'test failure'); END");
+    startWorker();
+    enqueueFinal("u1");
+    await(() -> calls.get() == 1);
+    Thread.sleep(300);
+    sql("DROP TRIGGER busy");
+
+    await(() -> !db.pollDone().isEmpty());
+    assertEquals(1, calls.get());
+  }
+
+  @Test void aWorkerKilledByAnErrorLeavesItsJobToTheReaper() throws Exception {
+    var started = new CountDownLatch(1);
+    recognizer = x -> {
+      started.countDown();
+      try { release.await(); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+      return new AsrEngine.Result("done", 0, 0);
+    };
+    var worker = startWorker();
+    enqueueFinal("u1");
+    assertTrue(started.await(10, TimeUnit.SECONDS));
+    worker.crashed = true;
+
+    worker.shutdown(db);
+
+    assertEquals(Map.of(ENGINE + "|processing", 1L), db.counts());
   }
 }

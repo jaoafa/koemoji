@@ -34,34 +34,59 @@ import org.slf4j.LoggerFactory;
 public final class Bot extends ListenerAdapter {
   private static final Logger log = LoggerFactory.getLogger(Bot.class);
 
-  private static final long IDLE_EVICT_MS = 5 * 60_000;
+  long idleEvictMs = 5 * 60_000;
 
   private final Config c;
   private final Db db;
-  private final Map<Long, Handler> handlers = new ConcurrentHashMap<>();
+  final Map<Long, Handler> handlers = new ConcurrentHashMap<>();
   private final ScheduledExecutorService sched = Executors.newScheduledThreadPool(2);
-  private volatile JDA jda;
-  private volatile Transcripts transcripts;
+  final ExecutorService writer = Executors.newSingleThreadExecutor(r -> Thread.ofPlatform().daemon().name("capture-db").unstarted(r));
+  volatile JDA jda;  // テストは偽の JDA を差し込む
+  private final Transcripts transcripts;
   private volatile boolean draining;
+  /** drain を始めた時点で、人間のいない VC にいたギルド(/join や E2E)。解除後も、そのまま残す。 */
+  private final Set<Long> unattended = ConcurrentHashMap.newKeySet();
+  private final Set<Long> left = ConcurrentHashMap.newKeySet();  // /leave したサーバー
+  long flushTimeoutMs = 30_000;
   private volatile Long e2eGuildId;
 
-  public Bot(Config c, Db db) { this.c = c; this.db = db; }
+  public Bot(Config c, Db db) {
+    this.c = c; this.db = db;
+    // 起動中に届いた音声でも発話を登録できるよう、JDA より先に作る
+    transcripts = new Transcripts(c, db, id -> jda == null ? null : jda.getChannelById(MessageChannel.class, id));
+  }
 
   public boolean connected() { return jda != null && jda.getStatus() == JDA.Status.CONNECTED; }
   public long activePipelines() { return handlers.values().stream().mapToLong(Handler::size).sum(); }
-  public long transcriptInflight() { return transcripts == null ? 0 : transcripts.inflightCount(); }
+  public long transcriptInflight() { return transcripts.inflightCount(); }
 
   /** @return すべてのユーザーの発話を閉じて final を登録できたなら true。失敗はこの drain の結果で、次の drain には持ち越さない */
   public synchronized boolean beginDrain() {
     draining = true;
+    unattended.clear();
+    if (jda != null) for (Handler handler : handlers.values()) {
+      var channel = handler.guild.getAudioManager().getConnectedChannel();
+      if (channel != null && humans(channel) == 0) unattended.add(handler.guild.getIdLong());
+    }
     boolean succeeded = true;
     for (Handler handler : handlers.values()) succeeded &= handler.drain();
+    succeeded &= flushWrites();  // drain の残ジョブ数の確認より先に、受け付け済みの発話を登録し終える
     return succeeded;
   }
 
   public synchronized void resumeDrain() {
     handlers.values().forEach(Handler::resume);
     draining = false;
+    if (jda != null) sched.execute(() -> guard(this::syncVoiceChannels));  // drain 中の入退室は無視したので、合わせ直す
+  }
+
+  /** @return 受け付け済みの書き込みがすべて終わったら true */
+  private boolean flushWrites() {
+    if (writer.isShutdown()) return true;
+    try { writer.submit(() -> {}).get(flushTimeoutMs, TimeUnit.MILLISECONDS); return true; }
+    catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    catch (ExecutionException | TimeoutException e) { log.warn("pending writes did not finish", e); }
+    return false;
   }
 
   public void start() throws InterruptedException {
@@ -89,13 +114,19 @@ public final class Bot extends ListenerAdapter {
     ).queue();
     // ChatWatcher はサーバーごとに /chatwatcher を登録していた。koemoji はグローバルコマンドだけを定義するので、古いコマンドを消す
     jda.getGuilds().forEach(g -> g.updateCommands().queue(null, err -> log.warn("could not clear guild commands of {}", g.getId(), err)));
-    transcripts = new Transcripts(c, db, id -> jda.getChannelById(MessageChannel.class, id));
-    sched.scheduleWithFixedDelay(() -> guard(() -> handlers.values().forEach(Handler::tick)), 100, 100, TimeUnit.MILLISECONDS);
-    sched.scheduleWithFixedDelay(() -> guard(transcripts::apply), 250, 250, TimeUnit.MILLISECONDS);
-    rejoinAfterRestart();
+    startBackgroundWork();
     c.e2e().ifPresent(this::startE2e);
     log.info("bot ready as {}", jda.getSelfUser().getName());
   }
+
+  /** ログイン後に始める定期処理と、今の入室状況に合わせた VC への参加。 */
+  void startBackgroundWork() {
+    sched.scheduleWithFixedDelay(() -> guard(this::tickHandlers), 100, 100, TimeUnit.MILLISECONDS);
+    sched.scheduleWithFixedDelay(() -> guard(transcripts::apply), 250, 250, TimeUnit.MILLISECONDS);
+    syncVoiceChannels();
+  }
+
+  void tickHandlers() { handlers.values().forEach(Handler::tick); }
 
   private OptionData engineOption(String description) {
     var option = new OptionData(OptionType.STRING, "engine", description, false);
@@ -109,6 +140,23 @@ public final class Bot extends ListenerAdapter {
     Guild g = e.getGuild();
     if (g == null) return;
     if (draining) { e.reply("The bot is updating; try again shortly.").setEphemeral(true).queue(); return; }
+    e.deferReply().queue();  // DB のロック待ちや VC への接続で、応答期限の 3 秒を超えないようにする
+    try {
+      handleCommand(e, g);
+    } catch (RuntimeException ex) {
+      log.warn("command {} failed", e.getName(), ex);
+      refuse(e, "The command failed; see the bot log.");
+    }
+  }
+
+  /** defer した公開の応答を取り下げて、実行した人にだけ理由を返す。 */
+  private static void refuse(SlashCommandInteractionEvent e, String reason) {
+    var hook = e.getHook();
+    Runnable send = () -> hook.sendMessage(reason).setEphemeral(true).queue();
+    hook.deleteOriginal().queue(x -> send.run(), err -> send.run());  // 取り下げに失敗しても、理由は返す
+  }
+
+  private void handleCommand(SlashCommandInteractionEvent e, Guild g) {
     switch (e.getName()) {
       case "register" -> {
         var opt = e.getOption("channel");
@@ -119,35 +167,31 @@ public final class Bot extends ListenerAdapter {
             || !tryRegister(db, g.getIdLong(), channel.getIdLong(), channel.getGuild().getIdLong(),
                 bot.hasPermission(channel, Permission.VIEW_CHANNEL),
                 bot.hasPermission(channel, Permission.MESSAGE_SEND), engine == null ? null : engine.getAsString())) {
-          e.reply("The bot must be able to view and send messages in that text channel.").setEphemeral(true).queue();
+          refuse(e, "The bot must be able to view and send messages in that text channel.");
           return;
         }
         String target = engine == null ? "the default destination" : "engine `" + engine.getAsString() + "`";
-        e.reply("Registered " + target + " for <#" + channel.getId() + ">; the bot now joins voice channels automatically.").queue();
+        e.getHook().sendMessage("Registered " + target + " for <#" + channel.getId() + ">; the bot now joins voice channels automatically.").queue();
       }
       case "unregister" -> {
         var engine = e.getOption("engine");
         unregisterRoute(g, engine == null ? null : engine.getAsString());
-        e.reply(engine == null ? "Unregistered all destinations." : "Unregistered engine `" + engine.getAsString() + "`.").queue();
+        e.getHook().sendMessage(engine == null ? "Unregistered all destinations." : "Unregistered engine `" + engine.getAsString() + "`.").queue();
       }
       case "join" -> {
-        if (!db.hasRoutes(g.getIdLong())) { e.reply("Run /register first.").setEphemeral(true).queue(); return; }
+        if (!db.hasRoutes(g.getIdLong())) { refuse(e, "Run /register first."); return; }
         var opt = e.getOption("channel");
         var vs = e.getMember() == null ? null : e.getMember().getVoiceState();
         AudioChannel target = opt != null ? opt.getAsChannel().asAudioChannel() : vs == null ? null : vs.getChannel();
-        if (target == null) { e.reply("Join a voice channel or specify one.").setEphemeral(true).queue(); return; }
-        try {
-          connect(g, target);
-          e.reply("Joined " + target.getAsMention()).queue();
-        } catch (Exception ex) {
-          log.warn("join failed", ex);
-          e.reply("Failed to join: " + ex.getMessage()).setEphemeral(true).queue();
-        }
+        if (target == null) { refuse(e, "Join a voice channel or specify one."); return; }
+        connect(g, target);
+        e.getHook().sendMessage("Joined " + target.getAsMention()).queue();
       }
       case "leave" -> {
-        if (!g.getAudioManager().isConnected()) { e.reply("Not in a voice channel.").setEphemeral(true).queue(); return; }
+        if (!g.getAudioManager().isConnected()) { refuse(e, "Not in a voice channel."); return; }
+        left.add(g.getIdLong());
         disconnect(g);
-        e.reply("Left.").queue();
+        e.getHook().sendMessage("Left.").queue();
       }
       default -> {}
     }
@@ -178,6 +222,7 @@ public final class Bot extends ListenerAdapter {
   }
 
   private void connect(Guild g, AudioChannel ch) {
+    left.remove(g.getIdLong());
     if (!db.hasRoutes(g.getIdLong())) return;
     Handler h = handlers.computeIfAbsent(g.getIdLong(), id -> new Handler(g));
     g.getAudioManager().setReceivingHandler(h);
@@ -211,22 +256,33 @@ public final class Bot extends ListenerAdapter {
         .orElse(OptionalLong.empty());
   }
 
-  /** 再起動で切れた接続の代わりに、登録済みのサーバーごとに人間の最も多い VC へ参加する。 */
-  private void rejoinAfterRestart() {
+  /** 今いるチャンネルに人間がいれば留まり、いなければ起動時と同じ基準で選ぶ。空なら参加先がない。 */
+  static OptionalLong pickSyncChannel(OptionalLong current, Collection<Candidate> candidates) {
+    if (current.isPresent() && candidates.stream().anyMatch(k -> k.channelId() == current.getAsLong() && k.humans() > 0)) return current;
+    return pickStartupChannel(candidates);
+  }
+
+  /** 再起動後と drain の解除後に、登録済みのサーバーごとの参加先を、今の入室状況に合わせる。 */
+  void syncVoiceChannels() {
     if (draining) return;
     for (Guild g : jda.getGuilds()) {
       try {
-        if (!db.hasRoutes(g.getIdLong()) || g.getAudioManager().isConnected()) continue;
+        if (!db.hasRoutes(g.getIdLong())) continue;
+        var cur = g.getAudioManager().getConnectedChannel();
+        if (cur != null && unattended.contains(g.getIdLong())) continue;
+        if (cur == null && left.contains(g.getIdLong())) continue;
         var channels = new ArrayList<AudioChannel>(g.getVoiceChannels());
         channels.addAll(g.getStageChannels());
         var candidates = channels.stream().map(ch -> new Candidate(ch.getIdLong(), humans(ch), isAfk(ch))).toList();
-        pickStartupChannel(candidates).ifPresent(id -> {
-          var ch = g.getChannelById(AudioChannel.class, id);
-          log.info("rejoin after restart guild={} channel={} humans={}", g.getId(), id, humans(ch));
-          connect(g, ch);
-        });
+        var current = cur == null ? OptionalLong.empty() : OptionalLong.of(cur.getIdLong());
+        var target = pickSyncChannel(current, candidates);
+        if (target.equals(current)) continue;
+        if (target.isEmpty()) { disconnect(g); continue; }
+        var ch = g.getChannelById(AudioChannel.class, target.getAsLong());
+        log.info("join guild={} channel={} humans={}", g.getId(), ch.getId(), humans(ch));
+        connect(g, ch);
       } catch (Exception ex) {
-        log.warn("rejoin failed guild={}", g.getId(), ex);
+        log.warn("voice channel sync failed guild={}", g.getId(), ex);
       }
     }
   }
@@ -273,6 +329,7 @@ public final class Bot extends ListenerAdapter {
         this::unregisterE2e,  // run.sh が必須とするログなので、切断より先に出す
         () -> runAll(List.copyOf(handlers.keySet()).stream().<Runnable>map(id -> () -> closeGuild(j, id)).toArray(Runnable[]::new)),
         sched::shutdownNow,
+        this::flushWrites,
         j::shutdown);
   }
 
@@ -312,6 +369,9 @@ public final class Bot extends ListenerAdapter {
   /** どこにも参加していなければ参加し、人間の多いチャンネルへ追従し、最後の人間が抜けたら退出する。 */
   @Override public void onGuildVoiceUpdate(GuildVoiceUpdateEvent e) {
     Guild g = e.getGuild();
+    // E2E や運用で、koemoji 自身の接続の変化を追えるようにする
+    if (e.getMember().equals(g.getSelfMember()))
+      log.info("voice state guild={} left={} joined={}", g.getId(), channelId(e.getChannelLeft()), channelId(e.getChannelJoined()));
     if (e.getMember().getUser().isBot()) {
       if (!draining && e.getMember().equals(g.getSelfMember()) && e.getChannelJoined() == null) disconnect(g);
       return;
@@ -327,12 +387,14 @@ public final class Bot extends ListenerAdapter {
     }
   }
 
+  private static String channelId(AudioChannel ch) { return ch == null ? "-" : ch.getId(); }
+
   /** JDA の音声を受け取り、ユーザーごとのパイプラインへ振り分ける。 */
-  private final class Handler implements AudioReceiveHandler {
-    private final Guild guild;
-    private final Map<Long, UserPipeline> users = new ConcurrentHashMap<>();
+  final class Handler implements AudioReceiveHandler {
+    final Guild guild;
+    final Map<Long, UserPipeline> users = new ConcurrentHashMap<>();
     private final Map<Long, String> usernames = new ConcurrentHashMap<>();
-    private boolean accepting = true;
+    boolean accepting = true;
 
     Handler(Guild g) { this.guild = g; }
 
@@ -345,7 +407,7 @@ public final class Bot extends ListenerAdapter {
       long uid = user.getIdLong();
       usernames.computeIfAbsent(uid, k -> user.getName());
       users.computeIfAbsent(uid, k -> UserPipeline.withUtteranceStartTime(c, db, usernames.get(uid), uid,
-          (id, startedAtMs) -> transcripts.register(id, guild.getIdLong(), uid, startedAtMs, usernames.get(uid))))
+          (id, startedAtMs) -> transcripts.register(id, guild.getIdLong(), uid, startedAtMs, usernames.get(uid)), writer))
           .accept(ua.getAudioData(1.0));
     }
 
@@ -354,7 +416,7 @@ public final class Bot extends ListenerAdapter {
         try { p.tick(); } catch (Throwable t) { log.warn("tick failed", t); }  // 1 人の失敗で他のユーザーの処理を止めない
       });
       users.values().removeIf(p -> {
-        if (!p.idle(IDLE_EVICT_MS)) return false;
+        if (!p.idle(idleEvictMs)) return false;
         p.close();
         return true;
       });

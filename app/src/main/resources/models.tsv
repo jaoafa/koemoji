@@ -1,6 +1,7 @@
 # name	dir	archive	sha256
+# sha256 を変えるときは dir も変える。同じ展開先を上書きすると、ロールバックした版が起動時に取り直すことになる。
 # dir は MODELS_DIR 以下の展開先、archive は asr-models リリースの <archive>.tar.bz2 の名前、sha256 はその .tar.bz2 のハッシュ。
-# vad だけは単一ファイルで、dir と archive がファイル名。アプリ (ModelTable) と scripts/download-models.sh が同じ表を読む。
+# vad だけは単一ファイルで、dir と archive がファイル名。アプリ (ModelTable) が読む。
 sensevoice	sensevoice	sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17	7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e
 reazon-ja-en	sherpa-onnx-zipformer-ja-en-reazonspeech-2025-01-17	sherpa-onnx-zipformer-ja-en-reazonspeech-2025-01-17	dc03758608c0280e2cbcaac4597467ffcf846ae0b06436f1706738a11da86f5d
 reazon-ja	sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01	sherpa-onnx-zipformer-ja-reazonspeech-2024-08-01	e0981d0d5d7b446d41010831b59091ebf57d2aa7b79980f67ca37af460b5842d

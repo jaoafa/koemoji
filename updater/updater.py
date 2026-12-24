@@ -26,6 +26,7 @@ OCI_VERSION_LABEL = "org.opencontainers.image.version"
 DEFAULT_IMAGE = "ghcr.io/jaoafa/koemoji:latest"
 DEFAULT_API = "https://api.github.com/repos/jaoafa/koemoji/releases/latest"
 READY_PHASE = "READY"
+MODEL_DOWNLOAD_TIMEOUT = 3600  # 全エンジンの初回取得は数 GB になる
 
 
 class UpdateError(RuntimeError):
@@ -149,13 +150,14 @@ class Compose:
         self.compose_file = compose_file
         self.runner = runner or subprocess.run
 
-    def run(self, *args: str) -> str:
+    def run(self, *args: str, capture: bool = True, timeout: float | None = None) -> str:
         command = [
             "docker", "compose", "--project-directory", str(self.project_dir),
             "-f", str(self.compose_file), *args,
         ]
-        result = self.runner(command, cwd=self.project_dir, text=True, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, check=False)
+        pipe = subprocess.PIPE if capture else None
+        result = self.runner(command, cwd=self.project_dir, text=True, stdout=pipe, stderr=pipe, check=False,
+                             timeout=timeout)
         if result.returncode != 0:
             raise UpdateError(f"Docker Compose command failed ({args[0] if args else 'unknown'}, exit {result.returncode})")
         return result.stdout
@@ -175,7 +177,9 @@ class Compose:
                              stderr=subprocess.PIPE, check=False)
         if result.returncode != 0:
             raise UpdateError(f"Docker inspect failed (exit {result.returncode})")
-        return json.loads(result.stdout)
+        # `compose ps --all` は `compose run` のコンテナも返すので、service のコンテナだけに絞る
+        return [container for container in json.loads(result.stdout)
+                if (container.get("Config", {}).get("Labels") or {}).get("com.docker.compose.oneoff") != "True"]
 
     def image_labels(self, image_id: str) -> dict[str, str]:
         command = ["docker", "image", "inspect", image_id]
@@ -221,6 +225,18 @@ class Compose:
 
     def pull(self, services: list[Service]) -> None:
         self.run("pull", "--quiet", *(service.name for service in services))
+
+    def download_models(self, services: list[Service]) -> None:
+        # 失敗の原因を追えるように、アプリの出力は updater のログへそのまま流す
+        for service in services:
+            name = f"koemoji-download-{uuid.uuid4().hex}"
+            try:
+                self.run("run", "--rm", "--no-deps", "-T", "--name", name, service.name, "download-models",
+                         capture=False, timeout=MODEL_DOWNLOAD_TIMEOUT)
+            except subprocess.TimeoutExpired as error:
+                # CLI を打ち切ってもコンテナは動き続けるので、消す
+                self.runner(["docker", "rm", "--force", name], check=False)
+                raise UpdateError(f"Model download for {service.name} did not finish in {MODEL_DOWNLOAD_TIMEOUT} s") from error
 
     def up(self, services: list[Service]) -> None:
         self.run("up", "--detach", "--no-deps", "--pull", "never", *(service.name for service in services))
@@ -308,14 +324,11 @@ class Updater:
     def resume(self, transaction: dict[str, Any]) -> bool:
         services = [Service(**service) for service in transaction["services"]]
         try:
+            self._download_missed(transaction, services)
             while True:
                 phase = transaction["phase"]
                 if phase == "PULLING":
-                    self.compose.pull(services)
-                    target = self.compose.image_metadata(transaction["image"])
-                    if target["version"] != transaction["release"]:
-                        raise UpdateError("Pulled latest image version does not match the latest GitHub release")
-                    transaction["target"] = target
+                    self._prepare(transaction, services)
                     self._phase(transaction, "DRAINING_CAPTURE")
                 elif phase == "DRAINING_CAPTURE":
                     capture = [service for service in services if service.mode in {"all", "capture"}]
@@ -332,9 +345,15 @@ class Updater:
                         return False
                     self._phase(transaction, "RECREATING")
                 elif phase == "RECREATING":
-                    self.compose.kill(services)
-                    self.compose.up(services)
-                    self._phase(transaction, "HEALTHCHECK")
+                    try:
+                        self.compose.kill(services)
+                        self.compose.up(services)
+                    except UpdateError:
+                        LOG.exception("Release %s could not be started and will not be retried", transaction["release"])
+                        self._failed_journal().write({"release": transaction["release"]})
+                        self._phase(transaction, "ROLLBACK")
+                    else:
+                        self._phase(transaction, "HEALTHCHECK")
                 elif phase == "HEALTHCHECK":
                     if not self._healthy(services, transaction["target"]["image_id"]):
                         LOG.warning("Release %s is unhealthy and will not be retried", transaction["release"])
@@ -356,8 +375,58 @@ class Updater:
                 else:
                     raise UpdateError("Transaction journal contains an unknown phase")
         except UpdateError:
-            LOG.exception("Update transaction %s remains at phase %s", transaction.get("id"), transaction.get("phase"))
+            phase = transaction.get("phase")
+            LOG.exception("Update transaction %s failed at phase %s", transaction.get("id"), phase)
+            if phase in {"PULLING", "DRAINING_CAPTURE", "DRAINING_WORKERS"}:
+                # コンテナはまだ変えていないので破棄し、次の確認で最新のリリースから始め直す
+                self.journal.clear()
+                if phase != "PULLING":
+                    try:
+                        self._cancel_drain(services)
+                    except UpdateError:
+                        LOG.exception("Could not cancel the drain; recording resumes when the lease expires")
+            elif phase in {"ROLLBACK", "ROLLBACK_HEALTHCHECK"}:
+                self._supersede(transaction, services)
             return False
+
+    def _prepare(self, transaction: dict[str, Any], services: list[Service]) -> None:
+        """image を取得し、サービスを止める前にモデルまで揃える。health check の制限時間に取得時間を含めないため。"""
+        self.compose.pull(services)
+        target = self.compose.image_metadata(transaction["image"])
+        if target["version"] != transaction["release"]:
+            raise UpdateError("Pulled latest image version does not match the latest GitHub release")
+        self.compose.download_models(services)
+        transaction["models_ready"] = True
+        transaction["target"] = target
+
+    def _download_missed(self, transaction: dict[str, Any], services: list[Service]) -> None:
+        """モデルを取得せずに PULLING を終えた古い updater の journal は、ここで取得する。"""
+        phase = transaction["phase"]
+        if transaction.get("models_ready") or phase not in {"DRAINING_CAPTURE", "DRAINING_WORKERS", "RECREATING"}:
+            return
+        try:
+            self.compose.download_models(services)
+        except UpdateError:
+            if phase != "RECREATING":
+                raise
+            # サービスが止まっているかもしれないので、取得できなくても起動へ進む
+            LOG.exception("Model download failed; starting release %s anyway", transaction["release"])
+            return
+        transaction["models_ready"] = True
+        self.journal.write(transaction)
+
+    def _supersede(self, transaction: dict[str, Any], services: list[Service]) -> None:
+        """ロールバックできない間に新しいリリースが出たら、戻し先を引き継いでそれを適用する。"""
+        try:
+            release = self.latest_release()
+            if release is None or parse_version(release) <= parse_version(transaction["release"]):
+                return
+            candidate = {**transaction, "release": release}
+            self._prepare(candidate, services)
+            # 動いているサービスを当てにできないので、drain を飛ばす
+            self._phase(candidate, "RECREATING")
+        except UpdateError:
+            LOG.exception("Newer release could not replace update transaction %s", transaction.get("id"))
 
     def cycle(self) -> float:
         """1 周期分の処理を行い、次の周期までの待ち秒数を返す。例外は送出しない。"""
@@ -367,7 +436,7 @@ class Updater:
                 self.resume(transaction)
                 return 60
             self.check()
-            return 600
+            return 60 if self.journal.read() else 600
         except Exception:
             LOG.exception("Update cycle failed")
             return 60

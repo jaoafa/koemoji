@@ -96,16 +96,16 @@ class AzureMaiStreamingEngineSessionTest {
   private static float[] samples(int n) { return new float[n]; }
 
   @Test void partialSendsOnlyTheSamplesAfterTheOnesAlreadySent() {
-    assertEquals("i6400", engine.recognizePartial("u1", samples(6400)).text());
-    assertEquals("i9600", engine.recognizePartial("u1", samples(9600)).text());
+    assertEquals("i6400", engine.recognize("u1", samples(6400), false).text());
+    assertEquals("i9600", engine.recognize("u1", samples(9600), false).text());
 
     assertEquals(1, server.sockets.size());
     assertEquals(List.of(3200, 3200, 3200), server.sockets.get(0).appended);
   }
 
   @Test void finalCommitsAndTheCleanSessionIsReusedForTheNextUtterance() {
-    assertEquals("final4000", engine.recognizeFinal("u1", samples(4000)).text());
-    assertEquals("final1600", engine.recognizeFinal("u2", samples(1600)).text());
+    assertEquals("final4000", engine.recognize("u1", samples(4000), true).text());
+    assertEquals("final1600", engine.recognize("u2", samples(1600), true).text());
 
     assertEquals(1, server.sockets.size());
     assertEquals(List.of(3200, 800, 1600), server.sockets.get(0).appended);
@@ -113,31 +113,42 @@ class AzureMaiStreamingEngineSessionTest {
   }
 
   @Test void inputShorterThanWhatWasSentRestartsFromTheBeginningOnANewSession() {
-    engine.recognizePartial("u1", samples(6400));
-    assertEquals("i3200", engine.recognizePartial("u1", samples(3200)).text());
+    engine.recognize("u1", samples(6400), false);
+    assertEquals("i3200", engine.recognize("u1", samples(3200), false).text());
 
     assertEquals(2, server.sockets.size());
     assertTrue(server.sockets.get(0).closed);
     assertEquals(List.of(3200), server.sockets.get(1).appended);
   }
 
-  @Test void sendFailureReconnectsAndRetriesOnce() {
+  @Test void sendFailureOnAReusedSessionReconnectsAndRetriesOnce() {
+    engine.recognize("u0", samples(3200), true);
     server.failingSends.add(0);
 
-    assertEquals("final3200", engine.recognizeFinal("u1", samples(3200)).text());
+    assertEquals("final3200", engine.recognize("u1", samples(3200), true).text());
 
     assertEquals(2, server.sockets.size());
     assertTrue(server.sockets.get(0).closed);
     assertEquals(List.of(3200), server.sockets.get(1).appended);
+  }
+
+  @Test void failureOnAFreshSessionIsNotRetriedImmediately() {
+    server.failingSends.add(0);
+
+    var e = assertThrows(IllegalStateException.class, () -> engine.recognize("u1", samples(3200), true));
+
+    assertEquals("java.io.IOException: send failed", e.getCause().getMessage());
+    assertEquals(1, server.sockets.size());
+    assertTrue(server.sockets.get(0).closed);
   }
 
   @Test void errorEventRetryClosesTheFailedSessionAndTheIdleOnesAndOpensANewOne() {
-    engine.recognizePartial("u1", samples(3200));
-    engine.recognizePartial("u2", samples(3200));
-    engine.recognizeFinal("u1", samples(3200));
+    engine.recognize("u1", samples(3200), false);
+    engine.recognize("u2", samples(3200), false);
+    engine.recognize("u1", samples(3200), true);
     server.errorOnCommit.add(1);
 
-    assertEquals("final3200", engine.recognizeFinal("u2", samples(3200)).text());
+    assertEquals("final3200", engine.recognize("u2", samples(3200), true).text());
 
     assertEquals(3, server.sockets.size());
     assertTrue(server.sockets.get(0).closed, "idle session is dropped after a failure");
@@ -147,9 +158,10 @@ class AzureMaiStreamingEngineSessionTest {
   }
 
   @Test void failingAgainOnTheRetryThrowsAndKeepsTheFirstFailureAsSuppressed() {
+    engine.recognize("u0", samples(3200), true);
     server.failingSends.addAll(List.of(0, 1));
 
-    var e = assertThrows(IllegalStateException.class, () -> engine.recognizeFinal("u1", samples(3200)));
+    var e = assertThrows(IllegalStateException.class, () -> engine.recognize("u1", samples(3200), true));
 
     assertEquals(2, server.sockets.size());
     assertTrue(server.sockets.stream().allMatch(s -> s.closed));
@@ -157,40 +169,75 @@ class AzureMaiStreamingEngineSessionTest {
     assertEquals("java.io.IOException: send failed", e.getCause().getSuppressed()[0].getMessage());
   }
 
-  @Test void finalWithoutCompletedTimesOutAndIsRetriedOnceOnAFreshSession() {
+  @Test void finalWithoutCompletedTimesOutWithoutAnImmediateRetry() {
     server.ignoreCommit = true;
 
-    var e = assertThrows(IllegalStateException.class, () -> engine.recognizeFinal("u1", samples(3200)));
+    var e = assertThrows(IllegalStateException.class, () -> engine.recognize("u1", samples(3200), true));
 
     assertInstanceOf(TimeoutException.class, e.getCause());
-    assertEquals(2, server.sockets.size());
+    assertEquals(1, server.sockets.size());
     assertTrue(server.sockets.stream().allMatch(s -> s.closed));
   }
 
-  @Test void connectionWithoutSessionCreatedTimesOutAndIsRetriedOnce() {
-    server.withholdCreated = true;
+  @Test void timeoutOnAReusedSessionIsNotRetriedImmediately() {
+    engine.recognize("u0", samples(3200), true);
+    server.ignoreCommit = true;
 
-    var e = assertThrows(IllegalStateException.class, () -> engine.recognizeFinal("u1", samples(3200)));
+    var e = assertThrows(IllegalStateException.class, () -> engine.recognize("u1", samples(3200), true));
 
     assertInstanceOf(TimeoutException.class, e.getCause());
-    assertEquals(2, server.sockets.size());
+    assertEquals(1, server.sockets.size());
+  }
+
+  @Test void interruptStopsWithoutARetryAndStaysSet() {
+    engine.recognize("u0", samples(3200), true);
+    server.ignoreCommit = true;
+    Thread.currentThread().interrupt();
+    try {
+      var e = assertThrows(IllegalStateException.class, () -> engine.recognize("u1", samples(3200), true));
+      assertInstanceOf(InterruptedException.class, e.getCause());
+      assertEquals(1, server.sockets.size());
+      assertTrue(server.sockets.get(0).closed);
+      assertTrue(Thread.currentThread().isInterrupted());
+    } finally {
+      Thread.interrupted();
+    }
+  }
+
+  @Test void connectionEstablishedAfterTheTimeoutIsAborted() {
+    var pending = new CompletableFuture<WebSocket>();
+    try (var late = new AzureMaiStreamingEngine(Config.of(Map.<String, String>of()::get), ENV::get, listener -> pending, 50, 50)) {
+      assertThrows(IllegalStateException.class, () -> late.recognize("u1", samples(3200), true));
+      var socket = new FakeSocket(server, 0, null);
+      pending.complete(socket);
+      assertTrue(socket.closed);
+    }
+  }
+
+  @Test void connectionWithoutSessionCreatedTimesOutWithoutAnImmediateRetry() {
+    server.withholdCreated = true;
+
+    var e = assertThrows(IllegalStateException.class, () -> engine.recognize("u1", samples(3200), true));
+
+    assertInstanceOf(TimeoutException.class, e.getCause());
+    assertEquals(1, server.sockets.size());
     assertTrue(server.sockets.stream().allMatch(s -> s.closed));
     assertTrue(server.sockets.stream().allMatch(s -> s.appended.isEmpty()));
   }
 
   @Test void inputWithoutAnUtteranceIdIsNeverContinuedAndItsSessionIsDiscarded() {
-    assertEquals("i3200", engine.recognizePartial(samples(3200)).text());
-    assertEquals("i3200", engine.recognizePartial(samples(3200)).text());
+    assertEquals("i3200", engine.recognize(null, samples(3200), false).text());
+    assertEquals("i3200", engine.recognize(null, samples(3200), false).text());
 
     assertEquals(2, server.sockets.size());
     assertTrue(server.sockets.stream().allMatch(s -> s.closed));
   }
 
-  @Test void ninthConcurrentUtteranceClosesTheSessionOfTheOldestOne() {
-    for (int i = 0; i < 9; i++) engine.recognizePartial("u" + i, samples(3200));
+  @Test void utteranceBeyondTheActiveLimitClosesTheSessionOfTheOldestOne() {
+    for (int i = 0; i < 33; i++) engine.recognize("u" + i, samples(3200), false);
 
-    assertEquals(9, server.sockets.size());
+    assertEquals(33, server.sockets.size());
     assertTrue(server.sockets.get(0).closed);
-    assertTrue(server.sockets.subList(1, 9).stream().noneMatch(s -> s.closed));
+    assertTrue(server.sockets.subList(1, 33).stream().noneMatch(s -> s.closed));
   }
 }

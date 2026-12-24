@@ -8,6 +8,7 @@ import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.*;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -22,6 +23,7 @@ import org.slf4j.LoggerFactory;
 public final class Worker {
   private static final Logger log = LoggerFactory.getLogger(Worker.class);
   private static final long STALE_MS = 5 * 60_000;
+  private static final int COMPLETE_ATTEMPTS = 5;
 
   private static final AtomicInteger alive = new AtomicInteger();
   /** "engine|final|partial" ごとの [ジョブ数, 認識に要したナノ秒]。 */
@@ -29,6 +31,12 @@ public final class Worker {
 
   private final AtomicBoolean acceptingClaims = new AtomicBoolean(true);
   private final AtomicInteger activeJobs = new AtomicInteger();
+
+  /** このプロセスの worker_id の接頭辞。 */
+  private final String owner = System.getenv().getOrDefault("HOSTNAME", "local") + "-" + ProcessHandle.current().pid() + "-";
+
+  /** Error でプロセスを落とすとき true。原因のジョブが回数を数えずに繰り返されないようにする。 */
+  volatile boolean crashed;
 
   Worker() {}
 
@@ -40,10 +48,9 @@ public final class Worker {
   /** {@code engines} は、エンジン名と設定から、そのエンジンを作る。テストが偽のエンジンを差し込むための口。 */
   public static Worker start(Config c, Db db, BiFunction<String, Config, AsrEngine> engines) {
     Worker worker = new Worker();
-    String host = System.getenv().getOrDefault("HOSTNAME", "local") + "-" + ProcessHandle.current().pid();
     // エンジンはスレッドを起動する前にここで作る。モデルがない・不正な場合に worker のスレッドが黙って落ちず、起動時にプロセスが失敗して再起動ポリシーが働くようにするため。
     for (int i = 0; i < c.workerEngines().size(); i++) {
-      String id = host + "-" + i, name = c.workerEngines().get(i);
+      String id = worker.owner + i, name = c.workerEngines().get(i);
       AsrEngine engine = engines.apply(name, c);
       Thread.ofPlatform().daemon().name("asr-" + name + "-" + i).start(() -> worker.loop(c, db, id, name, engine));
     }
@@ -52,6 +59,14 @@ public final class Worker {
       try { reap(c, db); } catch (Throwable t) { log.warn("reaper failed", t); }  // Error を放置すると、スケジュールが黙って止まる
     }, 10, 30, TimeUnit.SECONDS);
     return worker;
+  }
+
+  /** プロセスの終了時に呼ぶ。処理中のジョブを、reaper の回収を待たずにキューへ戻す。 */
+  public void shutdown(Db db) {
+    stopClaims();
+    if (crashed) return;  // reaper が retry_count を増やして回収する
+    int n = db.requeueOwned(owner);
+    if (n > 0) log.info("released {} jobs on shutdown", n);
   }
 
   public void stopClaims() { acceptingClaims.set(false); }
@@ -103,6 +118,7 @@ public final class Worker {
     } catch (Throwable t) {
       // OOM などの Error で、オンラインに見えるのに何も文字起こししない bot を残さない。終了して Docker に再起動させる
       log.error("worker {} died; exiting", id, t);
+      crashed = true;
       System.exit(1);
     } finally {
       if (up) alive.decrementAndGet();
@@ -119,18 +135,36 @@ public final class Worker {
           j.waitedMs(), c.jobStartWaitWarnSec());
   }
 
-  private static void run(Config c, Db db, String id, AsrEngine engine, String engineName, Db.Job j) {
+  private static void run(Config c, Db db, String id, AsrEngine engine, String engineName, Db.Job j) throws InterruptedException {
+    AsrEngine.Result result;
+    long took;
     try {
       float[] raw = read(j.audioPath(), j.snapshotBytes());
       long t = System.nanoTime();
-      AsrEngine.Result result = recognize(engine, raw, c, engineName, j.isFinal(), j.utteranceId());
-      long took = System.nanoTime() - t;
-      db.complete(j.id(), id, result.text(), result.logProbabilitySum(), result.scoredTokenCount());
-      stats.merge(engineName + "|" + (j.isFinal() ? "final" : "partial"), new long[] {1, took},
-          (a, b) -> new long[] {a[0] + b[0], a[1] + b[1]});
+      result = recognize(engine, raw, c, engineName, j.isFinal(), j.utteranceId());
+      took = System.nanoTime() - t;
     } catch (Exception e) {
       log.warn("job {} failed (retry {})", j.id(), j.retryCount(), e);
       db.fail(j, id, String.valueOf(e), c.retryMax(), c.retryBackoffMs());
+      return;
+    }
+    save(() -> db.complete(j.id(), id, result.text(), result.logProbabilitySum(), result.scoredTokenCount()), j.id(), 1000);
+    stats.merge(engineName + "|" + (j.isFinal() ? "final" : "partial"), new long[] {1, took},
+        (a, b) -> new long[] {a[0] + b[0], a[1] + b[1]});
+  }
+
+  /** 認識結果の保存だけをやり直す。失敗として再キューすると、同じ音声をもう一度認識してしまう。 */
+  static void save(Runnable complete, long jobId, long backoffMs) throws InterruptedException {
+    for (int attempt = 1; ; attempt++) {
+      try {
+        complete.run();
+        return;
+      } catch (RuntimeException e) {
+        if (attempt >= COMPLETE_ATTEMPTS) throw e;  // processing のまま残り、reaper が回収する
+        log.warn("job {} result could not be saved; retrying in {} ms", jobId, backoffMs, e);
+        Thread.sleep(backoffMs);
+        backoffMs *= 2;
+      }
     }
   }
 
@@ -147,7 +181,7 @@ public final class Worker {
     var discarded = new AsrEngine.Result("", 0, 0);
     if (peak(raw) < c.minPeak()) return discarded;
     float[] pcm = engine.capabilities().nativeStreaming() ? raw : preprocess(raw, c, engineName);
-    AsrEngine.Result result = isFinal ? engine.recognizeFinal(utteranceId, pcm) : engine.recognizePartial(utteranceId, pcm);
+    AsrEngine.Result result = engine.recognize(utteranceId, pcm, isFinal);
     boolean lowConfidence = result.scoredTokenCount() > 0
         && result.logProbabilitySum() / result.scoredTokenCount() < c.minAvgLogProbFor(engineName);
     return lowConfidence ? discarded : result;
@@ -183,7 +217,9 @@ public final class Worker {
 
   /** 前後に無音を足す。音声が突然始まる・終わると、先頭や末尾の音を落とすモデルがあるため。 */
   public static float[] pad(float[] x, int ms) {
-    int n = ms * 16;
+    int max = AsrEngine.MAX_INPUT_SECONDS * 16_000;
+    if (x.length > max) return Arrays.copyOf(x, max);  // 発話は VAD の窓の単位で切るので、上限をわずかに超える
+    int n = Math.min(ms * 16, (max - x.length) / 2);  // 長い発話は、入力の上限を超えない分だけ足す
     if (n <= 0) return x;
     float[] out = new float[x.length + 2 * n];
     System.arraycopy(x, 0, out, n, x.length);
@@ -203,6 +239,7 @@ public final class Worker {
   static void reap(Config c, Db db) throws IOException {
     int n = db.requeueStale(STALE_MS, c.retryMax());
     if (n > 0) log.warn("requeued {} stale jobs", n);
+    db.deleteOrphanRoutes(c.failedAudioTtlMin() * 60_000L);
     for (String[] e : db.expired(c.audioTtlMin() * 60_000L, c.failedAudioTtlMin() * 60_000L)) {
       try {
         Files.deleteIfExists(Path.of(e[1]));
