@@ -1,4 +1,5 @@
 import json
+import subprocess
 import tempfile
 import unittest
 import urllib.error
@@ -6,6 +7,7 @@ from pathlib import Path
 
 from updater.updater import (
     DEFAULT_IMAGE,
+    Compose,
     Journal,
     Service,
     UpdateError,
@@ -182,6 +184,9 @@ class UpdaterTests(unittest.TestCase):
             def pull(self, services):
                 events.append("pull")
 
+            def download_models(self, services):
+                events.append("download")
+
             def image_metadata(self, image):
                 return {"image_id": "target-id", "version": "2.0.0", "repo_digests": ["repo@sha256:target"]}
 
@@ -209,7 +214,8 @@ class UpdaterTests(unittest.TestCase):
             }
 
             self.assertTrue(updater.resume(transaction))
-            self.assertLess(events.index("pull"), events.index("drain"))
+            self.assertLess(events.index("pull"), events.index("download"))
+            self.assertLess(events.index("download"), events.index("drain"))
             self.assertLess(events.index("drain"), events.index("kill"))
             self.assertLess(events.index("rollback-tag"), len(events) - 1)
             self.assertEqual(2, events.count("kill"))
@@ -239,6 +245,9 @@ class FailedReleaseFlowTests(unittest.TestCase):
 
             def pull(self, services):
                 events.append("pull")
+
+            def download_models(self, services):
+                events.append("download")
 
             def image_metadata(self, image):
                 return {"image_id": "target-id", "version": "v2.0.0", "repo_digests": []}
@@ -312,7 +321,7 @@ class FailedReleaseFlowTests(unittest.TestCase):
         updater.compose.image_metadata = lambda image: {"image_id": "t", "version": "v2.0.1", "repo_digests": []}
 
         self.assertTrue(updater.check())
-        self.assertEqual(["pull", "kill", "up"], compose.events)
+        self.assertEqual(["pull", "download", "kill", "up"], compose.events)
 
     def test_unusable_failure_record_is_ignored(self):
         for content in ("{}", '{"release": 2}', '{"release": "latest"}'):
@@ -362,6 +371,167 @@ class FailedReleaseFlowTests(unittest.TestCase):
                 raise OSError("disk full")
 
         return Failing()
+
+
+class StuckTransactionTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.state = Path(directory.name)
+        self.events = []
+        self.broken = set()
+        self.target_version = "v2.0.0"
+        test = self
+
+        class FakeCompose:
+            def __getattr__(self, name):
+                def call(*_args):
+                    test.events.append(name)
+                    if name in test.broken:
+                        raise UpdateError(f"{name} failed")
+
+                return call
+
+            def image_metadata(self, image):
+                return {"image_id": "target-id", "version": test.target_version, "repo_digests": []}
+
+        self.updater = Updater(FakeCompose(), Journal(self.state / "transaction.json"), "secret")
+        self.updater.latest_release = lambda: "v2.0.0"
+        self.updater._drain = lambda services: True
+        self.updater._healthy = lambda *args, **kwargs: True
+
+    def resume(self, phase):
+        transaction = {
+            "id": "test", "release": "v2.0.0", "image": DEFAULT_IMAGE,
+            "services": [Service("koemoji", "all", DEFAULT_IMAGE, 8080).__dict__],
+            "previous": {"koemoji": {"image_id": "prior-id", "version": "v1.0.0"}},
+            "target": {"image_id": "target-id"}, "phase": phase,
+        }
+        self.updater.journal.write(transaction)
+        with self.assertLogs("koemoji-updater", "ERROR"):
+            return self.updater.resume(transaction)
+
+    def assert_not_recorded_as_failed(self):
+        self.assertFalse((self.state / "failed-release.json").exists())
+
+    def test_version_mismatch_discards_the_transaction(self):
+        self.target_version = "v2.0.1"
+        self.assertFalse(self.resume("PULLING"))
+        self.assertIsNone(self.updater.journal.read())
+        self.assert_not_recorded_as_failed()
+
+    def test_pull_or_download_failure_discards_the_transaction(self):
+        for broken in ("pull", "download_models"):
+            with self.subTest(broken=broken):
+                self.broken = {broken}
+                self.assertFalse(self.resume("PULLING"))
+                self.assertIsNone(self.updater.journal.read())
+                self.assertNotIn("kill", self.events)
+                self.assert_not_recorded_as_failed()
+
+    def test_drain_error_discards_the_transaction(self):
+        def fail(_):
+            raise UpdateError("rejected", status=401)
+
+        self.updater._drain = fail
+        self.assertFalse(self.resume("DRAINING_CAPTURE"))
+        self.assertIsNone(self.updater.journal.read())
+
+    def test_start_failure_rolls_back_and_records_the_release(self):
+        up_results = iter((UpdateError("up failed"), None))
+
+        def up(_):
+            error = next(up_results)
+            if error:
+                raise error
+
+        self.updater.compose.up = up
+        self.assertTrue(self.resume("RECREATING"))
+        self.assertIn("tag", self.events)
+        self.assertIsNone(self.updater.journal.read())
+        self.assertEqual({"release": "v2.0.0"}, json.loads((self.state / "failed-release.json").read_text()))
+
+    def test_failing_rollback_is_retried_while_no_newer_release_exists(self):
+        self.broken = {"up"}
+        self.assertFalse(self.resume("ROLLBACK"))
+        self.assertEqual("ROLLBACK", self.updater.journal.read()["phase"])
+        self.assertNotIn("pull", self.events)
+
+    def test_newer_release_replaces_a_stuck_rollback(self):
+        for phase in ("ROLLBACK", "ROLLBACK_HEALTHCHECK"):
+            with self.subTest(phase=phase):
+                self.broken = {"up"}
+                self.target_version = "v2.0.1"
+                self.updater.latest_release = lambda: "v2.0.1"
+                self.updater._healthy = lambda *args, **kwargs: False
+
+                self.assertFalse(self.resume(phase))
+
+                state = self.updater.journal.read()
+                self.assertEqual(("RECREATING", "v2.0.1"), (state["phase"], state["release"]))
+                self.assertEqual({"koemoji": {"image_id": "prior-id", "version": "v1.0.0"}}, state["previous"])
+
+    def test_stuck_rollback_is_kept_when_the_newer_release_cannot_be_prepared(self):
+        self.broken = {"up", "pull"}
+        self.updater.latest_release = lambda: "v2.0.1"
+        self.assertFalse(self.resume("ROLLBACK"))
+        state = self.updater.journal.read()
+        self.assertEqual(("ROLLBACK", "v2.0.0"), (state["phase"], state["release"]))
+
+
+class ComposeTests(unittest.TestCase):
+    def compose(self, returncode=0, stdout=""):
+        self.calls = []
+
+        def runner(command, **kwargs):
+            self.calls.append((command, kwargs))
+            return subprocess.CompletedProcess(command, returncode, stdout, "")
+
+        return Compose(Path("/project"), Path("/project/compose.yaml"), runner)
+
+    def test_download_models_runs_a_one_off_container_per_service(self):
+        self.compose().download_models([Service("a", "capture", DEFAULT_IMAGE, 8080),
+                                        Service("b", "worker", DEFAULT_IMAGE, 8080)])
+        prefix = ["docker", "compose", "--project-directory", "/project", "-f", "/project/compose.yaml",
+                  "run", "--rm", "--no-deps", "-T"]
+        self.assertEqual([prefix + ["a", "download-models"], prefix + ["b", "download-models"]],
+                         [command for command, _ in self.calls])
+        self.assertIsNone(self.calls[0][1]["stdout"])
+
+    def test_failed_command_raises_with_the_subcommand_and_exit_code(self):
+        with self.assertRaisesRegex(UpdateError, r"^Docker Compose command failed \(pull, exit 1\)$"):
+            self.compose(1).pull([Service("a", "all", DEFAULT_IMAGE, 8080)])
+
+    def test_container_ids_are_split_by_line(self):
+        self.assertEqual(["x", "y"], self.compose(stdout="x\ny\n\n").container_ids("a"))
+
+    def test_inspect_ignores_one_off_run_containers(self):
+        containers = [{"Id": "s", "Config": {"Labels": {"com.docker.compose.oneoff": "False"}}},
+                      {"Id": "r", "Config": {"Labels": {"com.docker.compose.oneoff": "True"}}}]
+        compose = self.compose(stdout=json.dumps(containers))
+        self.assertEqual(["s"], [item["Id"] for item in compose.inspect(["s", "r"])])
+
+
+class HealthyTests(unittest.TestCase):
+    def healthy(self, containers, body=b"ok"):
+        class FakeCompose:
+            def container_ids(self, name):
+                return ["id"] if containers else []
+
+            def inspect(self, ids):
+                return containers
+
+        updater = Updater(FakeCompose(), None, "secret", health_timeout=0.01, sleep=lambda _: None,
+                          opener=lambda *_args, **_kwargs: Response(body))
+        return updater._healthy([Service("koemoji", "all", DEFAULT_IMAGE, 8080)], "target-id")
+
+    def test_requires_a_running_target_container_that_answers_ok(self):
+        running = {"State": {"Status": "running"}, "Image": "target-id"}
+        self.assertTrue(self.healthy([running]))
+        self.assertFalse(self.healthy([]))
+        self.assertFalse(self.healthy([running], b"ng"))
+        self.assertFalse(self.healthy([{**running, "Image": "other"}]))
+        self.assertFalse(self.healthy([{**running, "State": {"Status": "exited"}}]))
 
 
 class JournalCorruptionTests(unittest.TestCase):
