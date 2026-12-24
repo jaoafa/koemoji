@@ -6,6 +6,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
 import java.util.Set;
+import net.dv8tion.jda.api.events.message.MessageDeleteEvent;
 import org.junit.jupiter.api.Test;
 
 class TranscriptsTest {
@@ -49,7 +50,7 @@ class TranscriptsTest {
     Instant since = Instant.now().minusSeconds(1);
     t.record(10, CH_A, KOEMOJI, GOOD);
     t.record(11, CH_B, KOEMOJI, GOOD);
-    t.delete(11);
+    t.onMessageDelete(new MessageDeleteEvent(null, 0, 11, null));
     assertEquals(List.of(CH_B), t.await(since, Duration.ofMillis(200)));
   }
 

@@ -38,7 +38,12 @@ for name in E2E_KOEMOJI_TOKEN E2E_SPEAKER_TOKEN E2E_GUILD_ID E2E_VOICE_CHANNEL_I
   if [ -z "${!name:-}" ]; then echo "::error::$name is required" >&2; exit 1; fi
 done
 
-# 自分で作ったデータディレクトリ(キュー DB と音声)は、終了時に消す
+# cleanup は jar がなくても残りを掃除できるようにする
+if [ "${1:-run}" != cleanup ]; then
+  [ -f e2e/target/koemoji-e2e.jar ] || { echo "::error::e2e/target/koemoji-e2e.jar is missing: run mvn -Pe2e -pl e2e -am package" >&2; exit 1; }
+fi
+
+# 自分で作ったデータディレクトリ(キュー DB と音声)は、成功したら消す
 own_data_dir=
 if [ -z "${E2E_DATA_DIR:-}" ]; then own_data_dir=$(mktemp -d); export E2E_DATA_DIR="$own_data_dir"; fi
 remove_data_dir() {
@@ -62,12 +67,12 @@ if [ "${1:-run}" = cleanup ]; then
   exit 0
 fi
 
-[ -f e2e/target/koemoji-e2e.jar ] || { echo "::error::e2e/target/koemoji-e2e.jar is missing: run mvn -Pe2e -pl e2e -am package" >&2; exit 1; }
-
 # 成功でも失敗でも、元の終了コードを保ったまま、ログの保存、hs_err の回収、トークンの混入の確認を行う
 finish() {
   local code=$?
   set +e
+  # 失敗したまま Discord に接続し続けないように先に止め、停止時のログも残す。コンテナは、調査できるように残す
+  "${compose[@]}" stop -t 30 >/dev/null 2>&1
   "${compose[@]}" logs --no-color > e2e/out/koemoji.log 2>&1
   cp "$E2E_DATA_DIR"/hs_err_pid*.log e2e/out/ 2>/dev/null
   if [ "$code" -ne 0 ]; then
@@ -82,9 +87,11 @@ finish() {
       break
     fi
   done
-  # 失敗したまま Discord に接続し続けないようにする。コンテナは、調査できるように残す
-  "${compose[@]}" stop -t 30 >/dev/null 2>&1
-  remove_data_dir
+  if [ "$code" -eq 0 ]; then
+    remove_data_dir
+  elif [ -n "$own_data_dir" ]; then
+    echo "data directory is kept for investigation: $own_data_dir"
+  fi
   exit "$code"
 }
 trap finish EXIT

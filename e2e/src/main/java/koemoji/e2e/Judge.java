@@ -9,11 +9,13 @@ final class Judge {
   static final List<List<String>> KEYWORDS = List.of(
       List.of("今日", "きょう"), List.of("とても"), List.of("天気"), List.of("公園"), List.of("散歩"));
   static final int MIN_MATCHES = 3;
+  /** 途中で切れた認識結果を合格にしないため、文の後半の語を少なくとも 1 つ求める。 */
+  private static final List<String> SECOND_HALF = List.of("公園", "散歩");
 
   private Judge() {}
 
   static boolean passes(String text) {
     String t = Normalizer.normalize(text, Normalizer.Form.NFKC).replaceAll("[\\s、。,.!?！？]", "");
-    return KEYWORDS.stream().filter(forms -> forms.stream().anyMatch(t::contains)).count() >= MIN_MATCHES;
+    return SECOND_HALF.stream().anyMatch(t::contains) && KEYWORDS.stream().filter(forms -> forms.stream().anyMatch(t::contains)).count() >= MIN_MATCHES;
   }
 }

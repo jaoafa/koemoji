@@ -22,6 +22,10 @@ class JudgeTest {
     assertFalse(Judge.passes(""));
   }
 
+  @Test void aTranscriptCutAfterTheFirstHalfFails() {
+    assertFalse(Judge.passes("今日はとても良い天気ですので"));
+  }
+
   @Test void whitespaceAndPunctuationInsideAWordDoNotMatter() {
     assertTrue(Judge.passes("今 日、は 天。気 で 公 園 へ"));
   }

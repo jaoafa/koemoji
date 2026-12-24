@@ -21,6 +21,7 @@ import net.dv8tion.jda.api.entities.GuildVoiceState;
 import net.dv8tion.jda.api.entities.Member;
 import net.dv8tion.jda.api.entities.SelfMember;
 import net.dv8tion.jda.api.entities.User;
+import net.dv8tion.jda.api.entities.channel.concrete.VoiceChannel;
 import net.dv8tion.jda.api.entities.channel.unions.AudioChannelUnion;
 import net.dv8tion.jda.api.events.guild.voice.GuildVoiceUpdateEvent;
 import net.dv8tion.jda.api.managers.AudioManager;
@@ -29,27 +30,29 @@ import org.junit.jupiter.api.Test;
 
 /** 偽の JDA を使って、自動参加、追従、退出、再起動後の再参加、停止、音声の受け付けを確かめる。 */
 class BotVoiceTest {
-  private final List<String> calls = new ArrayList<>();
+  final List<String> calls = new ArrayList<>();
   private final Map<Long, Person> people = new HashMap<>();
   private final Map<Long, AudioChannelUnion> channels = new java.util.TreeMap<>();
   private AudioChannelUnion connected;
   private Object receiver;
-  private Guild guild;
+  Guild guild;
   private SelfMember self;
-  private Db db;
-  private Bot bot;
+  Config config;
+  Db db;
+  Bot bot;
+  Long afkChannel;
   private java.nio.file.Path queueDb;
 
-  private static final class Person {
+  static final class Person {
     final boolean isBot;
     Long channel;
     Member member;
     Person(boolean isBot) { this.isBot = isBot; }
   }
 
-  private interface Answer { Object of(String method, Object[] args); }
+  interface Answer { Object of(String method, Object[] args); }
 
-  private static <T> T fake(Class<T> type, Answer answer) {
+  static <T> T fake(Class<T> type, Answer answer) {
     return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type}, (proxy, method, args) -> switch (method.getName()) {
       case "equals" -> proxy == args[0];
       case "hashCode" -> System.identityHashCode(proxy);
@@ -58,7 +61,7 @@ class BotVoiceTest {
     }));
   }
 
-  private Member person(long id, boolean isBot) { return person(Member.class, id, isBot); }
+  Member person(long id, boolean isBot) { return person(Member.class, id, isBot); }
 
   private <T extends Member> T person(Class<T> type, long id, boolean isBot) {
     var p = new Person(isBot);
@@ -96,8 +99,8 @@ class BotVoiceTest {
     var tmp = TestDirs.create("cwvoice");
     var env = Map.of("MODE", "capture", "AUDIO_DIR", tmp.resolve("audio").toString(), "QUEUE_DB", tmp.resolve("q.db").toString());
     queueDb = tmp.resolve("q.db");
-    var c = Config.of(env::get);
-    db = new Db(c);
+    config = Config.of(env::get);
+    db = new Db(config);
     var audio = fake(AudioManager.class, (m, a) -> {
       switch (m) {
         case "openAudioConnection" -> { connected = (AudioChannelUnion) a[0]; people.get(99L).channel = connected.getIdLong(); calls.add("connect:" + connected.getId()); }
@@ -114,6 +117,7 @@ class BotVoiceTest {
       case "getId" -> "1";
       case "getAudioManager" -> audio;
       case "getSelfMember" -> self;
+      case "getAfkChannel" -> afkChannel == null ? null : fake(VoiceChannel.class, (m2, a2) -> m2.equals("getIdLong") ? afkChannel : null);
       case "getVoiceChannels" -> List.copyOf(channels.values());
       case "getStageChannels" -> List.of();
       case "getChannelById" -> channels.get((Long) a[1]);
@@ -122,7 +126,7 @@ class BotVoiceTest {
     self = person(SelfMember.class, 99, true);
     channel(10);
     channel(20);
-    bot = new Bot(c, db);
+    bot = new Bot(config, db);
     bot.jda = fake(JDA.class, (m, a) -> switch (m) {
       case "getGuilds" -> List.of(guild);
       case "getGuildById" -> guild;
@@ -132,7 +136,12 @@ class BotVoiceTest {
     db.register(1, 100);
   }
 
-  private void move(Member member, Long to) {
+  /** 入退室のイベントを出さずに、いるチャンネルだけを決める。 */
+  void place(Member member, Long channel) {
+    people.values().stream().filter(x -> x.member == member).findFirst().orElseThrow().channel = channel;
+  }
+
+  void move(Member member, Long to) {
     Person p = people.values().stream().filter(x -> x.member == member).findFirst().orElseThrow();
     var from = p.channel == null ? null : channels.get(p.channel);
     p.channel = to;
@@ -157,8 +166,7 @@ class BotVoiceTest {
   }
 
   @Test void rejoinsTheChannelWithHumansAfterARestart() {
-    person(1, false);
-    people.get(1L).channel = 20L;
+    place(person(1, false), 20L);
     bot.syncVoiceChannels();
 
     assertEquals(List.of("connect:20"), calls);

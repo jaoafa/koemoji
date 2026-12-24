@@ -40,7 +40,7 @@ public final class Bot extends ListenerAdapter {
   private final Db db;
   final Map<Long, Handler> handlers = new ConcurrentHashMap<>();
   private final ScheduledExecutorService sched = Executors.newScheduledThreadPool(2);
-  private final ExecutorService writer = Executors.newSingleThreadExecutor(r -> Thread.ofPlatform().daemon().name("capture-db").unstarted(r));
+  final ExecutorService writer = Executors.newSingleThreadExecutor(r -> Thread.ofPlatform().daemon().name("capture-db").unstarted(r));
   volatile JDA jda;  // テストは偽の JDA を差し込む
   private final Transcripts transcripts;
   private volatile boolean draining;
@@ -113,11 +113,16 @@ public final class Bot extends ListenerAdapter {
     ).queue();
     // ChatWatcher はサーバーごとに /chatwatcher を登録していた。koemoji はグローバルコマンドだけを定義するので、古いコマンドを消す
     jda.getGuilds().forEach(g -> g.updateCommands().queue(null, err -> log.warn("could not clear guild commands of {}", g.getId(), err)));
+    startBackgroundWork();
+    c.e2e().ifPresent(this::startE2e);
+    log.info("bot ready as {}", jda.getSelfUser().getName());
+  }
+
+  /** ログイン後に始める定期処理と、再起動前の参加先への復帰。 */
+  void startBackgroundWork() {
     sched.scheduleWithFixedDelay(() -> guard(this::tickHandlers), 100, 100, TimeUnit.MILLISECONDS);
     sched.scheduleWithFixedDelay(() -> guard(transcripts::apply), 250, 250, TimeUnit.MILLISECONDS);
     syncVoiceChannels();
-    c.e2e().ifPresent(this::startE2e);
-    log.info("bot ready as {}", jda.getSelfUser().getName());
   }
 
   void tickHandlers() { handlers.values().forEach(Handler::tick); }
