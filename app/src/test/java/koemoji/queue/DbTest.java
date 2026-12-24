@@ -635,27 +635,45 @@ class DbTest {
     assertEquals(0, db.pendingJobCount());
   }
 
-  @Test void onlyTheOwnersProcessingJobsAreReleasedAndCountAsARetry() {
+  @Test void onlyTheOwnersProcessingJobsAreReleasedWithoutCountingAsARetry() {
     db.enqueue("u1", 1, true, "/x/u1", 100, "e");
     db.enqueue("u2", 1, true, "/x/u2", 100, "e");
     db.claim("host-1-0", "e");
     db.claim("host-12-0", "e");
 
-    assertEquals(1, db.requeueOwned("host-1-", 5));
+    assertEquals(1, db.requeueOwned("host-1-"));
 
     var released = db.claim("w", "e").get();
     assertEquals("u1", released.utteranceId());
-    assertEquals(1, released.retryCount());
+    assertEquals(0, released.retryCount());
     assertTrue(db.claim("w", "e").isEmpty());
   }
 
   @Test void concurrentStartupMigratesAnOlderDatabaseOnce() throws Exception {
-    try (var c = DriverManager.getConnection("jdbc:sqlite:" + queueDb); var st = c.createStatement()) {
-      st.execute("ALTER TABLE jobs DROP COLUMN user_id");
-      st.execute("DELETE FROM schema_migrations WHERE name='jobs_user_id_v1'");
+    for (int round = 0; round < 30; round++) {
+      try (var c = DriverManager.getConnection("jdbc:sqlite:" + queueDb); var st = c.createStatement()) {
+        st.execute("ALTER TABLE jobs DROP COLUMN user_id");
+        st.execute("DELETE FROM schema_migrations WHERE name='jobs_user_id_v1'");
+      }
+      startConcurrently(cfg);
     }
-    var starts = java.util.stream.IntStream.range(0, 4)
-        .mapToObj(i -> java.util.concurrent.CompletableFuture.runAsync(() -> new Db(cfg))).toList();
-    for (var start : starts) start.get();
+  }
+
+  @Test void concurrentStartupCreatesANewDatabase() throws Exception {
+    for (int round = 0; round < 100; round++) {
+      var dir = queueDb.resolveSibling("new" + round);
+      startConcurrently(Config.of(Map.of("QUEUE_DB", dir.resolve("q.db").toString(), "AUDIO_DIR", dir.resolve("audio").toString())::get));
+    }
+  }
+
+  private static void startConcurrently(Config config) throws Exception {
+    var go = new java.util.concurrent.CountDownLatch(1);
+    var failures = new java.util.concurrent.ConcurrentLinkedQueue<Throwable>();
+    var threads = java.util.stream.IntStream.range(0, 2).mapToObj(i -> Thread.ofPlatform().start(() -> {
+      try { go.await(); new Db(config); } catch (Throwable t) { failures.add(t); }
+    })).toList();
+    go.countDown();
+    for (var thread : threads) thread.join();
+    assertEquals(java.util.List.of(), java.util.List.copyOf(failures));
   }
 }

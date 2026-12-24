@@ -48,11 +48,12 @@ public final class Db {
     walPath = Path.of(cfg.queueDb() + "-wal");
     this.busyTimeoutMs = busyTimeoutMs;
     // journal_mode は DB に永続する。接続のたびに適用するとロックを要するため、ここで 1 回だけ設定する
-    tx(c -> {
+    // 新しい DB を複数プロセスが同時に開くと、busy_timeout を待たずに SQLITE_BUSY になるので、やり直す
+    txRetryingBusy("journalMode", c -> {
       try (Statement s = c.createStatement()) { s.execute("PRAGMA journal_mode=WAL"); }
       return null;
     });
-    tx(c -> {
+    txRetryingBusy("migrate", c -> {
       try (Statement s = c.createStatement()) {
         // capture と worker が同時に起動しても移行が重ならないよう、最初に書き込みロックを取る
         s.execute("BEGIN IMMEDIATE");
@@ -98,7 +99,7 @@ public final class Db {
         CREATE TABLE IF NOT EXISTS utterance_routes(
           utterance_id TEXT NOT NULL, engine TEXT NOT NULL, guild_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
           started_at INTEGER NOT NULL, name TEXT NOT NULL, channel_id INTEGER, message_id INTEGER,
-          stable_text TEXT NOT NULL DEFAULT '', PRIMARY KEY(utterance_id, engine))""");
+          stable_text TEXT NOT NULL DEFAULT '', done INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(utterance_id, engine))""");
   }
 
   private static void migrate(Connection c, String name, String... statements) throws SQLException {
@@ -256,8 +257,8 @@ public final class Db {
     });
   }
 
-  /** 投稿が済んでいない 1 エンジン分の発話情報。channelId と messageId は、ないとき null。 */
-  public record Route(String engine, long guildId, long userId, long startedAtMs, String name, Long channelId, Long messageId, String stableText) {}
+  /** 投稿が済んでいない発話の、1 エンジン分の情報。channelId と messageId は、ないとき null。done はそのエンジンの投稿が済んだことを示す。 */
+  public record Route(String engine, long guildId, long userId, long startedAtMs, String name, Long channelId, Long messageId, String stableText, boolean done) {}
 
   public void saveRoutes(String utt, long guildId, long userId, long startedAtMs, String name, Collection<String> engines, Map<String, Long> channels) {
     txRetryingBusy("saveRoutes", c -> {
@@ -280,7 +281,7 @@ public final class Db {
     return tx(c -> {
       var out = new ArrayList<Route>();
       try (var p = c.prepareStatement(
-          "SELECT engine,guild_id,user_id,started_at,name,channel_id,message_id,stable_text FROM utterance_routes WHERE utterance_id=?")) {
+          "SELECT engine,guild_id,user_id,started_at,name,channel_id,message_id,stable_text,done FROM utterance_routes WHERE utterance_id=?")) {
         p.setString(1, utt);
         try (var r = p.executeQuery()) {
           while (r.next()) {
@@ -288,7 +289,7 @@ public final class Db {
             Long channelId = r.wasNull() ? null : channel;
             long message = r.getLong(7);
             Long messageId = r.wasNull() ? null : message;
-            out.add(new Route(r.getString(1), r.getLong(2), r.getLong(3), r.getLong(4), r.getString(5), channelId, messageId, r.getString(8)));
+            out.add(new Route(r.getString(1), r.getLong(2), r.getLong(3), r.getLong(4), r.getString(5), channelId, messageId, r.getString(8), r.getInt(9) == 1));
           }
         }
       }
@@ -307,12 +308,18 @@ public final class Db {
     });
   }
 
-  public void deleteRoute(String utt, String engine) {
-    txRetryingBusy("deleteRoute", c -> {
-      try (var p = c.prepareStatement("DELETE FROM utterance_routes WHERE utterance_id=? AND engine=?")) {
-        p.setString(1, utt); p.setString(2, engine);
-        p.executeUpdate();
+  /** 1 エンジン分の投稿を完了にする。投稿先の共有の判定に使うので、行は全エンジンが済むまで残す。 */
+  public void finishRoute(String utt, String engine) {
+    txRetryingBusy("finishRoute", c -> {
+      c.setAutoCommit(false);
+      try (var p = c.prepareStatement("UPDATE utterance_routes SET done=1 WHERE utterance_id=? AND engine=?");
+           var q = c.prepareStatement("""
+               DELETE FROM utterance_routes WHERE utterance_id=?
+               AND NOT EXISTS(SELECT 1 FROM utterance_routes WHERE utterance_id=? AND done=0)""")) {
+        p.setString(1, utt); p.setString(2, engine); p.executeUpdate();
+        q.setString(1, utt); q.setString(2, utt); q.executeUpdate();
       }
+      c.commit();
       return null;
     });
   }
@@ -390,24 +397,26 @@ public final class Db {
    * すでに retryMax 回使い切ったジョブは失敗にし、worker を落とし続けるジョブが無限に繰り返されないようにする。
    */
   public int requeueStale(long timeoutMs, int retryMax) {
-    return requeueProcessing("started_at<?", System.currentTimeMillis() - timeoutMs, retryMax);
-  }
-
-  /** 終了するプロセスが、自分の取得したジョブ(worker_id が ownerPrefix で始まる)をすぐキューへ戻す。扱いは requeueStale と同じ。 */
-  public int requeueOwned(String ownerPrefix, int retryMax) {
-    return requeueProcessing("instr(worker_id, ?)=1", ownerPrefix, retryMax);
-  }
-
-  private int requeueProcessing(String condition, Object value, int retryMax) {
+    long startedBefore = System.currentTimeMillis() - timeoutMs;
     return tx(c -> {
       try (var give = c.prepareStatement(
-               "UPDATE jobs SET status='failed', completed_at=?, error='worker lost' WHERE status='processing' AND retry_count>=? AND " + condition);
+               "UPDATE jobs SET status='failed', completed_at=?, error='worker lost' WHERE status='processing' AND started_at<? AND retry_count>=?");
            var retry = c.prepareStatement(
-               "UPDATE jobs SET status='queued', retry_count=retry_count+1 WHERE status='processing' AND " + condition)) {
-        give.setLong(1, System.currentTimeMillis()); give.setInt(2, retryMax); give.setObject(3, value);
+               "UPDATE jobs SET status='queued', retry_count=retry_count+1 WHERE status='processing' AND started_at<?")) {
+        give.setLong(1, System.currentTimeMillis()); give.setLong(2, startedBefore); give.setInt(3, retryMax);
         int failed = give.executeUpdate();
-        retry.setObject(1, value);
+        retry.setLong(1, startedBefore);
         return failed + retry.executeUpdate();
+      }
+    });
+  }
+
+  /** 正常に終了するプロセスが、自分の取得したジョブ(worker_id が ownerPrefix で始まる)をキューへ戻す。ジョブの失敗ではないので、retry_count は増やさない。 */
+  public int requeueOwned(String ownerPrefix) {
+    return tx(c -> {
+      try (var p = c.prepareStatement("UPDATE jobs SET status='queued' WHERE status='processing' AND instr(worker_id, ?)=1")) {
+        p.setString(1, ownerPrefix);
+        return p.executeUpdate();
       }
     });
   }

@@ -71,10 +71,13 @@ public final class Main {
       return bot;
     });
     Bot bot = started.bot();
-    if (bot != null) Runtime.getRuntime().addShutdownHook(new Thread(bot::stop, "shutdown"));
-    Worker worker = started.worker();
-    if (worker != null) Runtime.getRuntime().addShutdownHook(new Thread(() -> worker.shutdown(c, db), "worker-shutdown"));
+    addShutdownHooks(db, bot, started.worker(), Runtime.getRuntime()::addShutdownHook);
     if (c.healthPort() > 0) new Ops(c, db, () -> bot != null && bot.connected(), new UpdateDrain(db, bot, started.worker()));
+  }
+
+  static void addShutdownHooks(Db db, Bot bot, Worker worker, java.util.function.Consumer<Thread> register) {
+    if (bot != null) register.accept(new Thread(bot::stop, "shutdown"));
+    if (worker != null) register.accept(new Thread(() -> worker.shutdown(db), "worker-shutdown"));
   }
 
   /** worker を Bot より先に起動する。worker の初期化に失敗したときに、処理するものがないまま Bot だけが VC に残らないようにするため。 */

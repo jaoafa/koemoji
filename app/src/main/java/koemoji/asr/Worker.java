@@ -34,6 +34,9 @@ public final class Worker {
   /** このプロセスの worker_id の接頭辞。 */
   private final String owner = System.getenv().getOrDefault("HOSTNAME", "local") + "-" + ProcessHandle.current().pid() + "-";
 
+  /** Error でプロセスを落とすとき true。原因のジョブが回数を数えずに繰り返されないようにする。 */
+  volatile boolean crashed;
+
   Worker() {}
 
   public static int alive() { return alive.get(); }
@@ -58,9 +61,10 @@ public final class Worker {
   }
 
   /** プロセスの終了時に呼ぶ。処理中のジョブを、reaper の回収を待たずにキューへ戻す。 */
-  public void shutdown(Config c, Db db) {
+  public void shutdown(Db db) {
     stopClaims();
-    int n = db.requeueOwned(owner, c.retryMax());
+    if (crashed) return;  // reaper が retry_count を増やして回収する
+    int n = db.requeueOwned(owner);
     if (n > 0) log.info("released {} jobs on shutdown", n);
   }
 
@@ -113,6 +117,7 @@ public final class Worker {
     } catch (Throwable t) {
       // OOM などの Error で、オンラインに見えるのに何も文字起こししない bot を残さない。終了して Docker に再起動させる
       log.error("worker {} died; exiting", id, t);
+      crashed = true;
       System.exit(1);
     } finally {
       if (up) alive.decrementAndGet();

@@ -25,6 +25,8 @@ class TranscriptsTest {
   final List<Runnable> pendingActions = new ArrayList<>();
   final Map<Long, MessageChannel> destinations = new ConcurrentHashMap<>();
   boolean deferActions;
+  Throwable failure = new RuntimeException("denied");
+  boolean throwOnQueue;
   final java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong();
   Path queueDb;
   Db db;
@@ -51,9 +53,10 @@ class TranscriptsTest {
       case "queue" -> {
         calls.add((channelId == CHANNEL ? "" : "channel-" + channelId + ":") + what
             + (what.startsWith("delete") || mentionsOff[0] ? "" : " !mentions-allowed"));
+        if (throwOnQueue) throw new IllegalStateException("no permission");
         if (fail) {
           @SuppressWarnings("unchecked") var err = (Consumer<Throwable>) a[1];
-          if (err != null) err.accept(new RuntimeException("denied"));
+          if (err != null) err.accept(failure);
         } else {
           Runnable complete = () -> {
             @SuppressWarnings("unchecked") var ok = (Consumer<Object>) a[0];
@@ -647,5 +650,139 @@ class TranscriptsTest {
 
     assertEquals("edit:1000:`bob`: `" + "x".repeat(1500) + "`", calls.get(calls.size() - 2));
     assertEquals("send:`bob`: `" + "y".repeat(600) + "`", calls.get(calls.size() - 1));
+  }
+
+  private static Throwable unknownMessage() {
+    return net.dv8tion.jda.api.exceptions.ErrorResponseException.create(net.dv8tion.jda.api.requests.ErrorResponse.UNKNOWN_MESSAGE,
+        new net.dv8tion.jda.api.requests.Response(new RuntimeException(), java.util.Set.of()));
+  }
+
+  private void tickAfter(long ms) {
+    clock.addAndGet(ms);
+    t.apply();
+  }
+
+  private void failedFinal(String utteranceId, int rev) {
+    db.enqueue(utteranceId, rev, true, "/x", 1, "a");
+    db.fail(db.claim("w", "a").get(), "w", "boom", 0, 1);
+    t.apply();
+  }
+
+  @Test void aFinalIsRetriedEvenAfterItsGroupWasAbandoned() {
+    destinations.put(CHANNEL, channel(CHANNEL, true));
+    result("a", 1, false, "partial");
+    tickAfter(Transcripts.ACTIVE_UTTERANCE_TIMEOUT_MS + 1);
+    result("a", 2, true, "final");
+
+    destinations.put(CHANNEL, channel());
+    tickAfter(60_000);
+
+    assertEquals("send:`bob`: `final`", calls.getLast());
+    assertEquals(3, calls.size());
+    assertEquals(0, db.unappliedResultCount());
+  }
+
+  @Test void restoringAnOlderUtteranceKeepsTheNewerUtterancesGroup() {
+    t.register("u1", 1, 42, System.currentTimeMillis(), "bob");
+    resultFor("u1", "a", 1, false, "old");
+    t = restarted();
+    t.register("u2", 1, 42, System.currentTimeMillis(), "bob");
+    resultFor("u2", "a", 1, false, "new");
+    resultFor("u1", "a", 2, true, "old done");
+    calls.clear();
+
+    tickAfter(Transcripts.ACTIVE_UTTERANCE_TIMEOUT_MS + 1);
+    t.apply();
+
+    assertEquals(List.of("delete:1000"), calls);  // 新しい発話の放置された暫定表示は、引き続き回収される
+  }
+
+  @Test void deletingAnAlreadyDeletedMessageDoesNotBlockTheNextUtterance() {
+    t.register("u1", 1, 42, System.currentTimeMillis(), "bob");
+    resultFor("u1", "a", 1, false, "partial");
+    failure = unknownMessage();
+    destinations.put(CHANNEL, channel(CHANNEL, true));
+    failedFinal("u1", 2);
+    for (int i = 0; i < 5; i++) tickAfter(60_000);
+    destinations.put(CHANNEL, channel());
+    t.register("u2", 1, 42, System.currentTimeMillis(), "bob");
+    resultFor("u2", "a", 1, true, "next");
+
+    assertEquals(List.of("send:`bob`: `partial`", "delete:1000", "send:`bob`: `next`"), calls);
+  }
+
+  @Test void aDeleteThatKeepsFailingIsGivenUp() {
+    result("a", 1, false, "partial");
+    destinations.put(CHANNEL, channel(CHANNEL, true));
+    failedFinal("u1", 2);
+    for (int i = 0; i < 20; i++) tickAfter(60_000);
+
+    assertEquals(Transcripts.SEND_ATTEMPTS, calls.stream().filter(x -> x.startsWith("delete")).count());
+  }
+
+  @Test void aFinalForADeletedMessageIsSentAsANewMessage() {
+    result("a", 1, false, "partial");
+    failure = unknownMessage();
+    destinations.put(CHANNEL, channel(CHANNEL, true));
+    result("a", 2, true, "final");
+    destinations.put(CHANNEL, channel());
+    tickAfter(60_000);
+
+    assertEquals("send:`bob`: `final`", calls.getLast());
+    assertEquals(0, db.unappliedResultCount());
+  }
+
+  @Test void aPermissionErrorThrownByQueueIsRetried() {
+    throwOnQueue = true;
+    result("a", 1, true, "final");
+    assertEquals(1, db.unappliedResultCount());
+    throwOnQueue = false;
+    tickAfter(60_000);
+
+    assertEquals(List.of("send:`bob`: `final`", "send:`bob`: `final`"), calls);
+    assertEquals(0, db.unappliedResultCount());
+  }
+
+  @Test void aFailedEditThatRemovesThePartialFromTheFullMessageIsRetried() {
+    t.register("u1", 1, 42, System.currentTimeMillis(), "bob");
+    resultFor("u1", "a", 1, true, "x".repeat(1500));
+    t.register("u2", 1, 42, System.currentTimeMillis(), "bob");
+    resultFor("u2", "a", 1, false, "y");
+    destinations.put(CHANNEL, channel(CHANNEL, true));
+    resultFor("u2", "a", 2, false, "y".repeat(600));
+    destinations.put(CHANNEL, channel());
+    calls.clear();
+    tickAfter(2_000);
+
+    assertEquals(List.of("edit:1000:`bob`: `" + "x".repeat(1500) + "`"), calls);
+  }
+
+  @Test void aPostBeingSavedIsNotRestoredAndSentAgain() throws Exception {
+    deferActions = true;
+    result("a", 1, true, "hello");
+    try (var lock = DriverManager.getConnection("jdbc:sqlite:" + queueDb); var st = lock.createStatement()) {
+      st.execute("BEGIN IMMEDIATE");
+      var callback = new Thread(pendingActions.getFirst());
+      callback.start();
+      Thread.sleep(200);
+      var tick = new Thread(t::apply);
+      tick.start();
+      Thread.sleep(300);
+      st.execute("COMMIT");
+      callback.join();
+      tick.join();
+    }
+
+    assertEquals(List.of("send:`bob`: `hello`"), calls);
+  }
+
+  @Test void theEnginePrefixSurvivesARestartAfterAnotherEngineHasPosted() throws Exception {
+    start("a,b");
+    result("a", 1, true, "one");
+    t = restarted();
+    result("b", 1, true, "two");
+
+    assertEquals(List.of("send:[a] `bob`: `one`", "send:[b] `bob`: `two`"), calls);
+    assertEquals(List.of(), db.routesOfUtterance("u1"));
   }
 }

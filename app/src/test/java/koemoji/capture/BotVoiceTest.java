@@ -1,6 +1,8 @@
 package koemoji.capture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
@@ -36,6 +38,7 @@ class BotVoiceTest {
   private SelfMember self;
   private Db db;
   private Bot bot;
+  private java.nio.file.Path queueDb;
 
   private static final class Person {
     final boolean isBot;
@@ -92,6 +95,7 @@ class BotVoiceTest {
   @BeforeEach void setUp() throws Exception {
     var tmp = TestDirs.create("cwvoice");
     var env = Map.of("MODE", "capture", "AUDIO_DIR", tmp.resolve("audio").toString(), "QUEUE_DB", tmp.resolve("q.db").toString());
+    queueDb = tmp.resolve("q.db");
     var c = Config.of(env::get);
     db = new Db(c);
     var audio = fake(AudioManager.class, (m, a) -> {
@@ -200,5 +204,118 @@ class BotVoiceTest {
     assertEquals(0, bot.activePipelines());
     speak(alice);
     assertEquals(1, bot.activePipelines());
+  }
+
+  private void await(java.util.function.BooleanSupplier condition) throws Exception {
+    long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(5);
+    while (!condition.getAsBoolean() && System.nanoTime() < deadline) Thread.sleep(20);
+  }
+
+  @Test void resumingADrainLeavesAChannelThatLostItsHumansDuringIt() throws Exception {
+    var alice = person(1, false);
+    move(alice, 10L);
+    bot.beginDrain();
+    move(alice, null);
+
+    bot.resumeDrain();
+    await(() -> calls.contains("disconnect"));
+
+    assertEquals(List.of("connect:10", "disconnect"), calls);
+  }
+
+  @Test void resumingADrainStaysInAChannelThatAlreadyHadNoHumans() throws Exception {
+    person(1, false);
+    move(person(2, true), 10L);
+    bot.jda.getGuilds().getFirst().getAudioManager().openAudioConnection(channels.get(10L));
+    bot.handlers.put(1L, bot.new Handler(guild));
+    bot.beginDrain();
+
+    bot.resumeDrain();
+    Thread.sleep(300);
+
+    assertEquals(List.of("connect:10"), calls);
+  }
+
+  @Test void transcriptStateIsUsableBeforeJdaStarts() throws Exception {
+    var tmp = TestDirs.create("cwvoice");
+    var env = Map.of("AUDIO_DIR", tmp.resolve("audio").toString(), "QUEUE_DB", tmp.resolve("q.db").toString());
+
+    assertEquals(0, new Bot(Config.of(env::get), db).transcriptInflight());
+  }
+
+  /** 常に発話中とみなす VAD 設定の Bot で、発話を 1 つ開いてから無音にする。 */
+  private void openUtteranceThenSilence() throws Exception {
+    ModelFixtures.vad();
+    var env = Map.of("MODE", "capture", "VAD_THRESHOLD", "0", "VAD_END_SILENCE_MS", "100", "MIN_UTTERANCE_MS", "0",
+        "AUDIO_DIR", queueDb.resolveSibling("audio").toString(), "QUEUE_DB", queueDb.toString());
+    var eager = new Bot(Config.of(env::get), db);
+    eager.jda = bot.jda;
+    bot = eager;
+    var alice = person(1, false);
+    move(alice, 10L);
+    for (int i = 0; i < 40; i++) speak(alice);
+    Thread.sleep(300);
+  }
+
+  @Test void finishingAnUtteranceDoesNotWaitForTheDatabaseAndDrainDoes() throws Exception {
+    openUtteranceThenSilence();
+    var drained = new java.util.concurrent.CompletableFuture<Boolean>();
+    try (var lock = java.sql.DriverManager.getConnection("jdbc:sqlite:" + queueDb); var st = lock.createStatement()) {
+      st.execute("BEGIN IMMEDIATE");
+      long start = System.nanoTime();
+      bot.tickHandlers();
+      assertTrue(System.nanoTime() - start < java.util.concurrent.TimeUnit.SECONDS.toNanos(3), "tick waited for the database");
+      Thread.ofPlatform().start(() -> drained.complete(bot.beginDrain()));
+      Thread.sleep(500);
+      assertFalse(drained.isDone(), "drain returned before the job was registered");
+      st.execute("COMMIT");
+    }
+    assertTrue(drained.get(20, java.util.concurrent.TimeUnit.SECONDS));
+    assertEquals(1, db.pendingJobCount());
+  }
+
+  @Test void drainFailsWhenPendingWritesDoNotFinish() throws Exception {
+    openUtteranceThenSilence();
+    bot.flushTimeoutMs = 200;
+    try (var lock = java.sql.DriverManager.getConnection("jdbc:sqlite:" + queueDb); var st = lock.createStatement()) {
+      st.execute("BEGIN IMMEDIATE");
+      bot.tickHandlers();
+      assertFalse(bot.beginDrain());
+      st.execute("COMMIT");
+    }
+  }
+
+  @Test void slashCommandsAreDeferredAndTheReasonIsSentEvenIfTheDeferredReplyCannotBeDeleted() {
+    var steps = new ArrayList<String>();
+    var hook = fake(net.dv8tion.jda.api.interactions.InteractionHook.class, (m, a) -> switch (m) {
+      case "deleteOriginal" -> action(net.dv8tion.jda.api.requests.RestAction.class, false, () -> steps.add("delete"));
+      case "sendMessage" -> action(net.dv8tion.jda.api.requests.restaction.WebhookMessageCreateAction.class, true, () -> steps.add("send:" + a[0]));
+      default -> null;
+    });
+    var interaction = fake(net.dv8tion.jda.api.interactions.commands.SlashCommandInteraction.class, (m, a) -> switch (m) {
+      case "getGuild" -> guild;
+      case "getName" -> "leave";
+      case "getHook" -> hook;
+      case "deferReply" -> action(net.dv8tion.jda.api.requests.restaction.interactions.ReplyCallbackAction.class, true, () -> steps.add("defer"));
+      default -> null;
+    });
+
+    bot.onSlashCommandInteraction(new net.dv8tion.jda.api.events.interaction.command.SlashCommandInteractionEvent(bot.jda, 0, interaction));
+
+    assertEquals(List.of("defer", "delete", "send:Not in a voice channel."), steps);
+  }
+
+  /** queue の呼び出しで、成功か失敗のコールバックを同期的に呼ぶ RestAction。 */
+  @SuppressWarnings("unchecked")
+  private static <T> T action(Class<T> type, boolean succeeds, Runnable queued) {
+    return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class<?>[] {type}, (self, method, args) -> {
+      if (!method.getName().equals("queue")) return self;
+      queued.run();
+      if (args != null && args.length > (succeeds ? 0 : 1)) {
+        var callback = (java.util.function.Consumer<Object>) args[succeeds ? 0 : 1];
+        if (callback != null) callback.accept(null);
+      }
+      return null;
+    }));
   }
 }

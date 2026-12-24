@@ -44,6 +44,9 @@ public final class Bot extends ListenerAdapter {
   volatile JDA jda;  // テストは偽の JDA を差し込む
   private final Transcripts transcripts;
   private volatile boolean draining;
+  /** drain を始めた時点で、人間のいない VC にいたギルド(/join や E2E)。解除後も、そのまま残す。 */
+  private final Set<Long> unattended = ConcurrentHashMap.newKeySet();
+  long flushTimeoutMs = 30_000;
   private volatile Long e2eGuildId;
 
   public Bot(Config c, Db db) {
@@ -59,9 +62,14 @@ public final class Bot extends ListenerAdapter {
   /** @return すべてのユーザーの発話を閉じて final を登録できたなら true。失敗はこの drain の結果で、次の drain には持ち越さない */
   public synchronized boolean beginDrain() {
     draining = true;
+    unattended.clear();
+    if (jda != null) for (Handler handler : handlers.values()) {
+      var channel = handler.guild.getAudioManager().getConnectedChannel();
+      if (channel != null && humans(channel) == 0) unattended.add(handler.guild.getIdLong());
+    }
     boolean succeeded = true;
     for (Handler handler : handlers.values()) succeeded &= handler.drain();
-    flushWrites();  // drain の残ジョブ数の確認より先に、受け付け済みの発話を登録し終える
+    succeeded &= flushWrites();  // drain の残ジョブ数の確認より先に、受け付け済みの発話を登録し終える
     return succeeded;
   }
 
@@ -71,11 +79,13 @@ public final class Bot extends ListenerAdapter {
     if (jda != null) sched.execute(() -> guard(this::syncVoiceChannels));  // drain 中の入退室は無視したので、合わせ直す
   }
 
-  private void flushWrites() {
-    if (writer.isShutdown()) return;
-    try { writer.submit(() -> {}).get(30, TimeUnit.SECONDS); }
+  /** @return 受け付け済みの書き込みがすべて終わったら true */
+  private boolean flushWrites() {
+    if (writer.isShutdown()) return true;
+    try { writer.submit(() -> {}).get(flushTimeoutMs, TimeUnit.MILLISECONDS); return true; }
     catch (InterruptedException e) { Thread.currentThread().interrupt(); }
     catch (ExecutionException | TimeoutException e) { log.warn("pending writes did not finish", e); }
+    return false;
   }
 
   public void start() throws InterruptedException {
@@ -136,7 +146,8 @@ public final class Bot extends ListenerAdapter {
   /** defer した公開の応答を取り下げて、実行した人にだけ理由を返す。 */
   private static void refuse(SlashCommandInteractionEvent e, String reason) {
     var hook = e.getHook();
-    hook.deleteOriginal().queue(x -> hook.sendMessage(reason).setEphemeral(true).queue());
+    Runnable send = () -> hook.sendMessage(reason).setEphemeral(true).queue();
+    hook.deleteOriginal().queue(x -> send.run(), err -> send.run());  // 取り下げに失敗しても、理由は返す
   }
 
   private void handleCommand(SlashCommandInteractionEvent e, Guild g) {
@@ -250,6 +261,7 @@ public final class Bot extends ListenerAdapter {
       try {
         if (!db.hasRoutes(g.getIdLong())) continue;
         var cur = g.getAudioManager().getConnectedChannel();
+        if (cur != null && unattended.contains(g.getIdLong())) continue;
         var channels = new ArrayList<AudioChannel>(g.getVoiceChannels());
         channels.addAll(g.getStageChannels());
         var candidates = channels.stream().map(ch -> new Candidate(ch.getIdLong(), humans(ch), isAfk(ch))).toList();
@@ -370,7 +382,7 @@ public final class Bot extends ListenerAdapter {
 
   /** JDA の音声を受け取り、ユーザーごとのパイプラインへ振り分ける。 */
   final class Handler implements AudioReceiveHandler {
-    private final Guild guild;
+    final Guild guild;
     final Map<Long, UserPipeline> users = new ConcurrentHashMap<>();
     private final Map<Long, String> usernames = new ConcurrentHashMap<>();
     boolean accepting = true;

@@ -5,6 +5,7 @@ import koemoji.queue.Db;
 
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
 import java.util.function.LongFunction;
 import java.util.function.LongSupplier;
 import net.dv8tion.jda.api.entities.Message;
@@ -24,7 +25,7 @@ final class Transcripts {
   private static final long JOIN_GRACE_MS = 1_200;
   private static final long GROUP_RETENTION_MS = 60_000;
   static final long ACTIVE_UTTERANCE_TIMEOUT_MS = 60_000;
-  static final int SEND_ATTEMPTS = 5;
+  static final int SEND_ATTEMPTS = 7;  // 間隔の合計は約 1 分
   private static final long SEND_RETRY_MS = 1_000;
 
   private static final class Msg {
@@ -80,6 +81,8 @@ final class Transcripts {
   private final LongFunction<MessageChannel> channels;
   private final Map<String, Utt> utts = new ConcurrentHashMap<>();
   private final Map<GroupKey, Group> displayGroups = new ConcurrentHashMap<>();
+  /** やり直しを待つグループ。displayGroups から外れたグループの分もやり直せるよう、別に持つ。 */
+  private final Set<Group> retrying = ConcurrentHashMap.newKeySet();
 
   private final LongSupplier clock;
 
@@ -106,9 +109,10 @@ final class Transcripts {
     var first = rows.get(0);
     var routes = new HashMap<String, Long>();
     for (var r : rows) if (r.channelId() != null) routes.put(r.engine(), r.channelId());
-    var u = new Utt(first.guildId(), first.userId(), first.startedAtMs(), routes, first.name(), rows.stream().map(Db.Route::engine).toList());
+    var u = new Utt(first.guildId(), first.userId(), first.startedAtMs(), routes, first.name(),
+        rows.stream().filter(r -> !r.done()).map(Db.Route::engine).toList());
     for (var r : rows) {
-      if (r.messageId() == null || r.channelId() == null) continue;
+      if (r.done() || r.messageId() == null || r.channelId() == null) continue;
       Group group = new Group();
       group.messageId = r.messageId();
       group.shownPartialId = id;
@@ -120,7 +124,7 @@ final class Transcripts {
       Msg m = new Msg();
       m.group = group;
       u.msgs.put(r.engine(), m);
-      displayGroups.put(new GroupKey(u.guildId, u.userId, r.engine(), r.channelId()), group);
+      displayGroups.putIfAbsent(new GroupKey(u.guildId, u.userId, r.engine(), r.channelId()), group);  // 再起動後の発話の表示は上書きしない
     }
     utts.put(id, u);
     return u;
@@ -130,8 +134,12 @@ final class Transcripts {
   void apply() {
     var done = db.pollDone();
     long now = clock.getAsLong();
+    for (Group group : retrying) {
+      if (group.inflight || now < group.retryAt) continue;
+      retrying.remove(group);
+      group.retry.run();
+    }
     displayGroups.forEach((key, group) -> {
-      if (group.retry != null && !group.inflight && now >= group.retryAt) group.retry.run();
       if (group.activeUtteranceId != null && !group.busy() && !group.deletePending
           && now - group.activeUpdatedAt > ACTIVE_UTTERANCE_TIMEOUT_MS) {
         log.warn("abandoning utterance {} stuck without a final for guild {}, engine {}, channel {}",
@@ -140,7 +148,7 @@ final class Transcripts {
       }
     });
     displayGroups.forEach((key, group) -> {
-      if (group.deletePending && !group.busy()) deleteGroupMessage(key, group);
+      if (group.deletePending && !group.busy() && now >= group.retryAt) deleteGroupMessage(key, group);
     });
     displayGroups.entrySet().removeIf(e -> !e.getValue().busy() && e.getValue().activeUtteranceId == null
         && !e.getValue().deletePending && e.getValue().lastFinalAt > 0
@@ -194,9 +202,9 @@ final class Transcripts {
   }
 
   private void settle(String id, Utt u, String engine) {
+    persist(id, () -> db.finishRoute(id, engine));  // utts から外す前に保存し、復元で投稿し直さないようにする
     u.pending.remove(engine);
     if (u.pending.isEmpty()) utts.remove(id);
-    persist(id, () -> db.deleteRoute(id, engine));
   }
 
   /** 復元用の情報の保存に失敗しても、投稿は続ける。 */
@@ -243,18 +251,35 @@ final class Transcripts {
     String text = escapeText(defaultFormat, group.stableText);
     boolean sharesDestination = u.routes.values().stream().filter(channelId::equals).count() > 1;
     String body = renderMessage(engine, user, text, sharesDestination, group, defaultFormat);
+    group.retry = null;
     group.inflight = true;
+    Consumer<Throwable> failed = err -> {
+      log.warn("cannot restore final transcript for guild {}, engine {}, channel {}", u.guildId, engine, channelId, err);
+      if (isUnknownMessage(err)) group.messageId = null;
+      else if (retryLater(group, () -> showStable(u, engine, group))) return;
+      group.failures = 0;
+      group.inflight = false;
+    };
     try {
       ch.editMessageById(group.messageId, body).setAllowedMentions(List.of()).queue(
-          x -> group.inflight = false,
-          err -> {
-            group.inflight = false;
-            log.warn("cannot restore final transcript for guild {}, engine {}, channel {}", u.guildId, engine, channelId, err);
-          });
+          x -> { group.failures = 0; group.inflight = false; }, failed);
     } catch (RuntimeException ex) {
-      group.inflight = false;
-      log.warn("cannot restore final transcript for guild {}, engine {}, channel {}", u.guildId, engine, channelId, ex);
+      failed.accept(ex);
     }
+  }
+
+  private static boolean isUnknownMessage(Throwable err) {
+    return err instanceof ErrorResponseException e && e.getErrorResponse() == ErrorResponse.UNKNOWN_MESSAGE;
+  }
+
+  /** @return 試行回数が残っていて、やり直しを予約したら true */
+  private boolean retryLater(Group group, Runnable action) {
+    if (++group.failures >= SEND_ATTEMPTS) return false;
+    group.retryAt = clock.getAsLong() + (SEND_RETRY_MS << (group.failures - 1));
+    group.retry = action;
+    group.inflight = false;
+    retrying.add(group);
+    return true;
   }
 
   private void deleteGroupMessage(GroupKey key, Group group) {
@@ -267,22 +292,25 @@ final class Transcripts {
     if (ch == null) return;
     Long messageId = group.messageId;
     group.inflight = true;
-    try {
-      ch.deleteMessageById(messageId).queue(
-          x -> {
-            group.messageId = null;
-            group.deletePending = false;
-            group.inflight = false;
-            displayGroups.remove(key, group);
-          }, err -> {
-            group.inflight = false;
-            log.warn("cannot retract failed transcript for guild {}, engine {}, channel {}",
-                key.guildId(), key.engine(), key.channelId(), err);
-          });
-    } catch (RuntimeException ex) {
+    Runnable gone = () -> {
+      group.messageId = null;
+      group.deletePending = false;
+      group.failures = 0;
       group.inflight = false;
+      displayGroups.remove(key, group);
+    };
+    Consumer<Throwable> failed = err -> {
       log.warn("cannot retract failed transcript for guild {}, engine {}, channel {}",
-          key.guildId(), key.engine(), key.channelId(), ex);
+          key.guildId(), key.engine(), key.channelId(), err);
+      // 消せないメッセージのために、後続の発話の投稿を止め続けない
+      if (isUnknownMessage(err) || ++group.failures >= SEND_ATTEMPTS) { gone.run(); return; }
+      group.retryAt = clock.getAsLong() + (SEND_RETRY_MS << (group.failures - 1));
+      group.inflight = false;
+    };
+    try {
+      ch.deleteMessageById(messageId).queue(x -> gone.run(), failed);
+    } catch (RuntimeException ex) {
+      failed.accept(ex);
     }
   }
 
@@ -589,8 +617,7 @@ final class Transcripts {
             x -> finished.run(), err -> deliveryFailed(id, u, engine, group, channelId, ch, body, fin, err));
       }
     } catch (RuntimeException ex) {  // JDA は権限を同期的に検査する(例: bot が「メッセージを送信」を失った場合)
-      log.warn("cannot post for guild {}, engine {}, channel {}", u.guildId, engine, channelId, ex);
-      finished.run();
+      deliveryFailed(id, u, engine, group, channelId, ch, body, fin, ex);
     }
   }
 
@@ -598,13 +625,11 @@ final class Transcripts {
       boolean fin, Throwable err) {
     log.warn("post failed for guild {}, engine {}, channel {}", u.guildId, engine, channelId, err);
     // 削除されたメッセージは編集し直せないので、次は新しく送る
-    if (err instanceof ErrorResponseException e && e.getErrorResponse() == ErrorResponse.UNKNOWN_MESSAGE) group.messageId = null;
-    if (fin && ++group.failures < SEND_ATTEMPTS) {
-      group.retryAt = clock.getAsLong() + (SEND_RETRY_MS << (group.failures - 1));
-      group.retry = () -> deliver(id, u, engine, group, channelId, ch, body, true);
-      group.inflight = false;
-      return;
-    }
+    if (isUnknownMessage(err)) group.messageId = null;
+    if (fin && retryLater(group, () -> {
+      MessageChannel current = channels.apply(channelId);
+      deliver(id, u, engine, group, channelId, current == null ? ch : current, body, true);
+    })) return;
     group.failures = 0;
     group.inflight = false;
     if (fin) settle(id, u, engine);
