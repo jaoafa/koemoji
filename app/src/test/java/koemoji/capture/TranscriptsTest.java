@@ -587,4 +587,65 @@ class TranscriptsTest {
 
     assertEquals(List.of("channel-8:send:a: one"), calls);
   }
+
+  private Transcripts restarted() {
+    var env = Map.of("AUDIO_DIR", queueDb.resolveSibling("audio").toString(), "QUEUE_DB", queueDb.toString(), "ASR_ENGINES", "a");
+    return new Transcripts(Config.of(env::get), db, destinations::get, clock::get);
+  }
+
+  @Test void aFinalRecognizedAfterARestartEditsTheMessageThatShowedThePartial() {
+    result("a", 1, false, "こんにちは");
+    t = restarted();
+    result("a", 2, true, "こんにちは世界");
+
+    assertEquals(List.of("send:`bob`: `こんにちは`", "edit:1000:`bob`: `こんにちは世界`"), calls);
+    assertEquals(List.of(), db.routesOfUtterance("u1"));
+    assertEquals(0, db.unappliedResultCount());
+  }
+
+  @Test void aFinalWithoutAnyPartialIsPostedAfterARestart() {
+    t = restarted();
+    result("a", 1, true, "こんにちは");
+
+    assertEquals(List.of("send:`bob`: `こんにちは`"), calls);
+  }
+
+  @Test void aFailedFinalPostIsRetriedAndStaysUnappliedUntilItIsDelivered() {
+    destinations.put(CHANNEL, channel(CHANNEL, true));
+    result("a", 1, true, "こんにちは");
+    assertEquals(1, db.unappliedResultCount());
+
+    destinations.put(CHANNEL, channel());
+    t = restarted();
+    t.apply();
+
+    assertEquals(List.of("send:`bob`: `こんにちは`", "send:`bob`: `こんにちは`"), calls);
+    assertEquals(0, db.unappliedResultCount());
+  }
+
+  @Test void retriesWaitForTheBackoffAndGiveUpAfterTheLastAttempt() {
+    destinations.put(CHANNEL, channel(CHANNEL, true));
+    result("a", 1, true, "こんにちは");
+    t.apply();
+    assertEquals(1, calls.size());
+
+    for (int i = 0; i < 10; i++) {
+      clock.addAndGet(60_000);
+      t.apply();
+    }
+    assertEquals(Transcripts.SEND_ATTEMPTS, calls.size());
+    assertEquals(0, db.unappliedResultCount());
+  }
+
+  @Test void splittingRemovesThePartialFromTheFullMessage() {
+    register("u1", 1, "bob");
+    t.register("u1", 1, 42, System.currentTimeMillis(), "bob");
+    resultFor("u1", "a", 1, true, "x".repeat(1500));
+    t.register("u2", 1, 42, System.currentTimeMillis(), "bob");
+    resultFor("u2", "a", 1, false, "y");
+    resultFor("u2", "a", 2, false, "y".repeat(600));
+
+    assertEquals("edit:1000:`bob`: `" + "x".repeat(1500) + "`", calls.get(calls.size() - 2));
+    assertEquals("send:`bob`: `" + "y".repeat(600) + "`", calls.get(calls.size() - 1));
+  }
 }

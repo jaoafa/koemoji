@@ -622,4 +622,36 @@ class DbTest {
     new Db(cfg);
     assertEquals(java.util.List.of("u1=7"), userIds());
   }
+
+  @Test void enqueueAllRegistersNoEngineWhenOneInsertFails() throws Exception {
+    try (var c = DriverManager.getConnection("jdbc:sqlite:" + queueDb); var st = c.createStatement()) {
+      st.execute("CREATE TRIGGER reject_b BEFORE INSERT ON jobs WHEN NEW.engine='b' BEGIN SELECT RAISE(ABORT, 'test failure'); END");
+    }
+    assertThrows(IllegalStateException.class, () -> db.enqueueAll("u1", 1, true, "/x/u1", 100, java.util.List.of("a", "b"), null));
+    assertEquals(0, db.pendingJobCount());
+  }
+
+  @Test void onlyTheOwnersProcessingJobsAreReleasedAndCountAsARetry() {
+    db.enqueue("u1", 1, true, "/x/u1", 100, "e");
+    db.enqueue("u2", 1, true, "/x/u2", 100, "e");
+    db.claim("host-1-0", "e");
+    db.claim("host-12-0", "e");
+
+    assertEquals(1, db.requeueOwned("host-1-", 5));
+
+    var released = db.claim("w", "e").get();
+    assertEquals("u1", released.utteranceId());
+    assertEquals(1, released.retryCount());
+    assertTrue(db.claim("w", "e").isEmpty());
+  }
+
+  @Test void concurrentStartupMigratesAnOlderDatabaseOnce() throws Exception {
+    try (var c = DriverManager.getConnection("jdbc:sqlite:" + queueDb); var st = c.createStatement()) {
+      st.execute("ALTER TABLE jobs DROP COLUMN user_id");
+      st.execute("DELETE FROM schema_migrations WHERE name='jobs_user_id_v1'");
+    }
+    var starts = java.util.stream.IntStream.range(0, 4)
+        .mapToObj(i -> java.util.concurrent.CompletableFuture.runAsync(() -> new Db(cfg))).toList();
+    for (var start : starts) start.get();
+  }
 }

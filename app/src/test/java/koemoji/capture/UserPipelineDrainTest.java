@@ -151,4 +151,24 @@ class UserPipelineDrainTest {
     field.setAccessible(true);
     return field;
   }
+
+  @Test void audioThreadOnlyQueuesTheDatabaseWrites() throws Exception {
+    Fixture fixture = fixture();
+    var queued = new java.util.ArrayList<Runnable>();
+    var notified = new java.util.ArrayList<String>();
+    var clock = new java.util.concurrent.atomic.AtomicLong(1_000_000);
+    var pipeline = new UserPipeline(fixture.config(), fixture.db(), "test", 1L, (id, startedAtMs) -> notified.add(id),
+        new UserPipeline.VadDetector() {
+          @Override public float compute(float[] samples) { return 1; }
+          @Override public void reset() {}
+          @Override public void release() {}
+        }, clock::get, queued::add);
+
+    pipeline.accept(new byte[UserPipeline.WIN * 3 * 4 * 5]);
+    clock.addAndGet(60_000);
+    pipeline.tick();
+
+    assertEquals(java.util.List.of(), notified);
+    assertEquals(1, queued.size());
+  }
 }
