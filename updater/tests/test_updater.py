@@ -494,9 +494,29 @@ class ComposeTests(unittest.TestCase):
                                         Service("b", "worker", DEFAULT_IMAGE, 8080)])
         prefix = ["docker", "compose", "--project-directory", "/project", "-f", "/project/compose.yaml",
                   "run", "--rm", "--no-deps", "-T"]
-        self.assertEqual([prefix + ["a", "download-models"], prefix + ["b", "download-models"]],
-                         [command for command, _ in self.calls])
+        commands = [command for command, _ in self.calls]
+        names = [command.pop(command.index("--name") + 1) for command in commands]
+        for command in commands:
+            command.remove("--name")
+        self.assertEqual([prefix + ["a", "download-models"], prefix + ["b", "download-models"]], commands)
+        self.assertEqual(2, len(set(names)))
         self.assertIsNone(self.calls[0][1]["stdout"])
+        self.assertEqual(3600, self.calls[0][1]["timeout"])
+
+    def test_a_hung_model_download_removes_its_container(self):
+        commands = []
+
+        def runner(command, **kwargs):
+            commands.append(command)
+            if "download-models" in command:
+                raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+            return subprocess.CompletedProcess(command, 0, "", "")
+
+        compose = Compose(Path("/project"), Path("/project/compose.yaml"), runner)
+        with self.assertRaisesRegex(UpdateError, r"^Model download for a did not finish in 3600 s$"):
+            compose.download_models([Service("a", "all", DEFAULT_IMAGE, 8080)])
+        name = commands[0][commands[0].index("--name") + 1]
+        self.assertEqual(["docker", "rm", "--force", name], commands[1])
 
     def test_failed_command_raises_with_the_subcommand_and_exit_code(self):
         with self.assertRaisesRegex(UpdateError, r"^Docker Compose command failed \(pull, exit 1\)$"):

@@ -26,6 +26,7 @@ OCI_VERSION_LABEL = "org.opencontainers.image.version"
 DEFAULT_IMAGE = "ghcr.io/jaoafa/koemoji:latest"
 DEFAULT_API = "https://api.github.com/repos/jaoafa/koemoji/releases/latest"
 READY_PHASE = "READY"
+MODEL_DOWNLOAD_TIMEOUT = 3600  # 全エンジンの初回取得は数 GB になる
 
 
 class UpdateError(RuntimeError):
@@ -149,13 +150,14 @@ class Compose:
         self.compose_file = compose_file
         self.runner = runner or subprocess.run
 
-    def run(self, *args: str, capture: bool = True) -> str:
+    def run(self, *args: str, capture: bool = True, timeout: float | None = None) -> str:
         command = [
             "docker", "compose", "--project-directory", str(self.project_dir),
             "-f", str(self.compose_file), *args,
         ]
         pipe = subprocess.PIPE if capture else None
-        result = self.runner(command, cwd=self.project_dir, text=True, stdout=pipe, stderr=pipe, check=False)
+        result = self.runner(command, cwd=self.project_dir, text=True, stdout=pipe, stderr=pipe, check=False,
+                             timeout=timeout)
         if result.returncode != 0:
             raise UpdateError(f"Docker Compose command failed ({args[0] if args else 'unknown'}, exit {result.returncode})")
         return result.stdout
@@ -227,7 +229,14 @@ class Compose:
     def download_models(self, services: list[Service]) -> None:
         # 失敗の原因を追えるように、アプリの出力は updater のログへそのまま流す
         for service in services:
-            self.run("run", "--rm", "--no-deps", "-T", service.name, "download-models", capture=False)
+            name = f"koemoji-download-{uuid.uuid4().hex}"
+            try:
+                self.run("run", "--rm", "--no-deps", "-T", "--name", name, service.name, "download-models",
+                         capture=False, timeout=MODEL_DOWNLOAD_TIMEOUT)
+            except subprocess.TimeoutExpired as error:
+                # CLI を打ち切ってもコンテナは動き続けるので、消す
+                self.runner(["docker", "rm", "--force", name], check=False)
+                raise UpdateError(f"Model download for {service.name} did not finish in {MODEL_DOWNLOAD_TIMEOUT} s") from error
 
     def up(self, services: list[Service]) -> None:
         self.run("up", "--detach", "--no-deps", "--pull", "never", *(service.name for service in services))
