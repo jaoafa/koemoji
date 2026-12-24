@@ -649,18 +649,20 @@ class DbTest {
     assertTrue(db.claim("w", "e").isEmpty());
   }
 
-  @Test void concurrentStartupMigratesAnOlderDatabaseOnce() throws Exception {
-    for (int round = 0; round < 30; round++) {
-      try (var c = DriverManager.getConnection("jdbc:sqlite:" + queueDb); var st = c.createStatement()) {
-        st.execute("ALTER TABLE jobs DROP COLUMN user_id");
-        st.execute("DELETE FROM schema_migrations WHERE name='jobs_user_id_v1'");
-      }
-      startConcurrently(cfg);
+  @Test void migratingAnOlderDatabaseWaitsForAnotherWritersLock() throws Exception {
+    try (var c = DriverManager.getConnection("jdbc:sqlite:" + queueDb); var st = c.createStatement()) {
+      st.execute("ALTER TABLE jobs DROP COLUMN user_id");
+      st.execute("DELETE FROM schema_migrations WHERE name='jobs_user_id_v1'");
+      st.execute("BEGIN IMMEDIATE");
+      var start = java.util.concurrent.CompletableFuture.runAsync(() -> new Db(cfg));
+      Thread.sleep(2_000);
+      st.execute("COMMIT");
+      start.get(20, java.util.concurrent.TimeUnit.SECONDS);
     }
   }
 
   @Test void concurrentStartupCreatesANewDatabase() throws Exception {
-    for (int round = 0; round < 100; round++) {
+    for (int round = 0; round < 300; round++) {  // 競合は確率的なので、回数で再現させる
       var dir = queueDb.resolveSibling("new" + round);
       startConcurrently(Config.of(Map.of("QUEUE_DB", dir.resolve("q.db").toString(), "AUDIO_DIR", dir.resolve("audio").toString())::get));
     }
@@ -669,7 +671,7 @@ class DbTest {
   private static void startConcurrently(Config config) throws Exception {
     var go = new java.util.concurrent.CountDownLatch(1);
     var failures = new java.util.concurrent.ConcurrentLinkedQueue<Throwable>();
-    var threads = java.util.stream.IntStream.range(0, 2).mapToObj(i -> Thread.ofPlatform().start(() -> {
+    var threads = java.util.stream.IntStream.range(0, 3).mapToObj(i -> Thread.ofPlatform().start(() -> {
       try { go.await(); new Db(config); } catch (Throwable t) { failures.add(t); }
     })).toList();
     go.countDown();

@@ -243,18 +243,23 @@ class BotVoiceTest {
     assertEquals(0, new Bot(Config.of(env::get), db).transcriptInflight());
   }
 
-  /** 常に発話中とみなす VAD 設定の Bot で、発話を 1 つ開いてから無音にする。 */
+  /** 日本語の音声を流して発話を 1 つ開き、無音の判定時間が過ぎるまで待つ。 */
   private void openUtteranceThenSilence() throws Exception {
     ModelFixtures.vad();
-    var env = Map.of("MODE", "capture", "VAD_THRESHOLD", "0", "VAD_END_SILENCE_MS", "100", "MIN_UTTERANCE_MS", "0",
+    short[] speech = ModelFixtures.jaWav();
+    var env = Map.of("MODE", "capture", "VAD_END_SILENCE_MS", "1500",
         "AUDIO_DIR", queueDb.resolveSibling("audio").toString(), "QUEUE_DB", queueDb.toString());
     var eager = new Bot(Config.of(env::get), db);
     eager.jda = bot.jda;
     bot = eager;
     var alice = person(1, false);
     move(alice, 10L);
-    for (int i = 0; i < 40; i++) speak(alice);
-    Thread.sleep(300);
+    for (int from = 0; from + 320 <= speech.length; from += 320) {
+      var frame = new short[1920];  // 20 ms の 48 kHz ステレオ
+      for (int i = 0; i < 320; i++) java.util.Arrays.fill(frame, i * 6, i * 6 + 6, speech[from + i]);
+      ((Bot.Handler) receiver).handleUserAudio(new UserAudio(alice.getUser(), frame));
+    }
+    Thread.sleep(1600);
   }
 
   @Test void finishingAnUtteranceDoesNotWaitForTheDatabaseAndDrainDoes() throws Exception {
@@ -271,7 +276,7 @@ class BotVoiceTest {
       st.execute("COMMIT");
     }
     assertTrue(drained.get(20, java.util.concurrent.TimeUnit.SECONDS));
-    assertEquals(1, db.pendingJobCount());
+    assertEquals(1, db.pendingJobCount(), "one utterance");
   }
 
   @Test void drainFailsWhenPendingWritesDoNotFinish() throws Exception {
