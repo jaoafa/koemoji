@@ -66,12 +66,12 @@ Environment `e2e` のシークレットと変数が揃っていないと、`e2e-
 
 ### 実行するタイミング
 
-`ci.yml` の `e2e` ジョブが、ドラフトでない PR(同一リポジトリのもの)、`master` への push、週 1 回の定期実行で動きます。マージキューでは動きません。テスト用ギルドは 1 つなので、同時に 2 つは動かず、`e2e` ジョブの `concurrency` は `cancel-in-progress: false` なので、実行中の E2E が、新しい実行によって取り消されることはありません。待機できるのは 1 件だけで、さらに新しい実行が来ると、古い待機は置き換わって取り消されます(GitHub Actions の仕様)。また、ワークフロー全体は PR(または ref)ごとに `cancel-in-progress: true` なので、同じ PR に新しく push すると、その PR の古い実行は E2E を含めて取り消されます。失敗したときは、koemoji のログ、発話側のログ、取得した投稿(`transcripts.json`)が成果物に保存されます。自動のリトライはしません。モデル(全エンジン分と VAD、合計で約 1.4GB)は、`e2e-models` ジョブが `actions/cache` へ保存し、`e2e` ジョブは読むだけにします。fork のコードをチェックアウトするジョブでキャッシュへ書くと、キャッシュ汚染になるためです。キャッシュは `e2e/koemoji.env`、`scripts/download-models.sh`、`models.tsv`、モデルの取得に関わるコードの変更で更新されます。キャッシュがなければ、koemoji が起動時にダウンロードします。
+`ci.yml` の `e2e` ジョブが、ドラフトでない PR(同一リポジトリのもの)、`master` への push、週 1 回の定期実行で動きます。マージキューでは動きません。テスト用ギルドは 1 つなので、同時に 2 つは動かず、`e2e` ジョブの `concurrency` は `cancel-in-progress: false` なので、実行中の E2E が、新しい実行によって取り消されることはありません。待機できるのは 1 件だけで、さらに新しい実行が来ると、古い待機は置き換わって取り消されます(GitHub Actions の仕様)。また、ワークフロー全体は PR(または ref)ごとに `cancel-in-progress: true` なので、同じ PR に新しく push すると、その PR の古い実行は E2E を含めて取り消されます。失敗したときは、koemoji のログ、発話側のログ、取得した投稿(`transcripts.json`)が成果物に保存されます。自動のリトライはしません。モデル(全エンジン分と VAD、合計で約 1.4GB)は、`e2e-models` ジョブが `actions/cache` へ保存し、`e2e` ジョブは読むだけにします。fork のコードをチェックアウトするジョブでキャッシュへ書くと、キャッシュ汚染になるためです。キャッシュは `e2e/koemoji.env`、`models.tsv`、モデルの取得に関わるコードの変更で更新されます。キャッシュがなければ、koemoji が起動時にダウンロードします。
 
 ### ローカルでの実行
 
 ```sh
-scripts/download-models.sh sensevoice reazon-ja parakeet-ja   # data/models へモデルを取得(約 1.4GB。なくても起動時にダウンロードされます)
+ASR_ENGINES=sensevoice,reazon-ja,parakeet-ja MODELS_DIR=data/models VAD_MODEL=data/models/silero_vad.onnx java -jar app/target/koemoji.jar download-models   # data/models へモデルを取得(約 1.4GB。なくても起動時にダウンロードされます)
 mvn -Pe2e -pl e2e -am package   # e2e/target/koemoji-e2e.jar
 docker build -t koemoji:e2e .
 # 上の表の環境変数を設定してから

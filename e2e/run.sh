@@ -39,7 +39,7 @@ for name in E2E_KOEMOJI_TOKEN E2E_SPEAKER_TOKEN E2E_GUILD_ID E2E_VOICE_CHANNEL_I
 done
 
 export E2E_DATA_DIR="${E2E_DATA_DIR:-$(mktemp -d)}"
-# 既定は data/models(docs/development.mdや scripts/download-models.sh と同じ)。CI ではここをキャッシュする
+# 既定は data/models(docs/development.md と同じ)。CI ではここをキャッシュする
 export E2E_MODELS_DIR="${E2E_MODELS_DIR:-$PWD/data/models}"
 mkdir -p "$E2E_MODELS_DIR" e2e/out
 compose=(docker compose -f e2e/compose.yaml)

@@ -33,6 +33,8 @@ public final class Models {
 
   private static final Source DEFAULT = new Source(BASE, CONNECT_TIMEOUT, READ_TIMEOUT, ModelTable.ALL);
 
+  private static final String MARKER = ".sha256";
+
   private Models() {}
 
   public static void ensure(Config c) {
@@ -67,16 +69,19 @@ public final class Models {
   }
 
   private static void fetchFile(Path target, Source src) throws IOException {
-    if (Files.exists(target)) return;
-    String name = target.getFileName().toString();
     ModelTable.Entry pinned = src.table().get(ModelTable.VAD);
-    if (pinned == null || !pinned.archive().equals(name)) throw new IOException("unknown model file " + name + ": no pinned sha256");
+    String name = target.getFileName().toString();
+    boolean known = pinned != null && pinned.archive().equals(name);
+    Path marker = target.resolveSibling(name + ".sha256");
+    if (Files.exists(target) && (!known || cached(marker, pinned))) return;  // 表にない名前のファイルは、利用者が用意したものとして使う
+    if (!known) throw new IOException("unknown model file " + name + ": no pinned sha256");
     log.info("downloading {}", name);
     Files.createDirectories(target.toAbsolutePath().getParent());
-    Path tmp = target.resolveSibling(name + ".part");
+    Path tmp = partPath(target.toAbsolutePath().getParent(), name);
     try {
-      download(src, name, pinned.sha256(), in -> Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING));
+      download(src, name, pinned.sha256(), in -> Files.copy(in, tmp));
       Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
+      Files.writeString(marker, pinned.sha256());
     } catch (IOException | RuntimeException ex) {
       try { Files.deleteIfExists(tmp); } catch (IOException cleanup) { ex.addSuppressed(cleanup); }
       throw ex;
@@ -87,18 +92,41 @@ public final class Models {
     ModelTable.Entry pinned = src.table().get(engine);
     if (pinned == null) return;  // クラウドのエンジンにダウンロードするモデルはない
     Path target = c.modelsDir().resolve(pinned.dir());
-    if (Files.isDirectory(target)) return;
+    Path marker = target.resolve(MARKER);
+    if (Files.isDirectory(target) && cached(marker, pinned)) return;
     log.info("downloading model {} ({})", engine, pinned.archive());
     // 展開先の隣で展開し、検証が済んでから名前を変える。ダウンロードが中断しても、検証に失敗しても、中途半端なキャッシュが残らない。
-    Path tmp = c.modelsDir().resolve(pinned.dir() + ".part");
-    deleteTree(tmp);
+    Path tmp = partPath(c.modelsDir(), pinned.dir());
     try {
       download(src, pinned.archive() + ".tar.bz2", pinned.sha256(), in -> extract(in, tmp));
-      Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
+      Files.writeString(tmp.resolve(MARKER), pinned.sha256());
+      if (Files.isDirectory(target) && !cached(marker, pinned)) deleteTree(target);
+      try {
+        Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
+      } catch (IOException ex) {
+        if (!Files.isDirectory(target)) throw ex;
+        deleteTree(tmp);  // MODELS_DIR を共有する別のプロセスが先に確定した
+      }
     } catch (IOException | RuntimeException ex) {
       try { deleteTree(tmp); } catch (IOException cleanup) { ex.addSuppressed(cleanup); }
       throw ex;
     }
+  }
+
+  /** 取得済みのキャッシュが対応表の版かを返す。記録がないキャッシュは、現在の版とみなして記録する(全モデルの取り直しを避ける)。 */
+  private static boolean cached(Path marker, ModelTable.Entry pinned) throws IOException {
+    if (Files.exists(marker)) return Files.readString(marker).strip().equals(pinned.sha256());
+    Files.writeString(marker, pinned.sha256());
+    return true;
+  }
+
+  /** 並行する取得が書き込み合わないよう一意の名前にする。強制終了で残った 1 日以上前の作業用は、ここで消す。 */
+  private static Path partPath(Path parent, String name) throws IOException {
+    long cutoff = System.currentTimeMillis() - Duration.ofDays(1).toMillis();
+    try (DirectoryStream<Path> stale = Files.newDirectoryStream(parent, name + ".part*")) {
+      for (Path p : stale) if (Files.getLastModifiedTime(p).toMillis() < cutoff) deleteTree(p);
+    }
+    return parent.resolve(name + ".part-" + UUID.randomUUID());  // createTempDirectory は 0700 で作るので使わない
   }
 
   private interface Sink { void accept(InputStream in) throws IOException; }

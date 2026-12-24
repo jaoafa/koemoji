@@ -128,6 +128,10 @@ class ModelsTest {
     }
   }
 
+  private static void assertNoPartLeft(Path dir) throws IOException {
+    try (var ls = Files.list(dir)) { assertTrue(ls.noneMatch(p -> p.getFileName().toString().contains(".part"))); }
+  }
+
   private static void assertNothingLeftBehind(Path dir) throws IOException {
     try (var ls = Files.list(dir)) {
       assertEquals(java.util.List.of(), ls.map(p -> p.getFileName().toString()).sorted().toList());
@@ -138,7 +142,19 @@ class ModelsTest {
     withServer(x -> respond(x, GOOD_ARCHIVE, GOOD_ARCHIVE.length), Duration.ofSeconds(5), (src, c, dir) -> {
       Models.ensureWorkers(c, src);
       assertEquals("abc", Files.readString(dir.resolve("sensevoice/tokens.txt")));
-      assertFalse(Files.exists(dir.resolve("sensevoice.part")));
+      assertNoPartLeft(dir);
+    });
+  }
+
+  @Test void aCacheRecordedForAnotherVersionIsDownloadedAgain() throws Exception {
+    withServer(x -> respond(x, GOOD_ARCHIVE, GOOD_ARCHIVE.length), Duration.ofSeconds(5), (src, c, dir) -> {
+      Models.ensureWorkers(c, src);
+      Files.writeString(dir.resolve("sensevoice/tokens.txt"), "old");
+      Models.ensureWorkers(c, src);
+      assertEquals("old", Files.readString(dir.resolve("sensevoice/tokens.txt")));
+      Files.writeString(dir.resolve("sensevoice/.sha256"), "0".repeat(64));
+      Models.ensureWorkers(c, src);
+      assertEquals("abc", Files.readString(dir.resolve("sensevoice/tokens.txt")));
     });
   }
 
@@ -146,7 +162,7 @@ class ModelsTest {
     withServer(x -> respond(x, VAD_BYTES, VAD_BYTES.length), Duration.ofSeconds(5), (src, c, dir) -> {
       Models.ensureCapture(c, src);
       assertArrayEquals(VAD_BYTES, Files.readAllBytes(dir.resolve("silero_vad.onnx")));
-      assertFalse(Files.exists(dir.resolve("silero_vad.onnx.part")));
+      assertNoPartLeft(dir);
     });
   }
 

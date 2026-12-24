@@ -38,8 +38,8 @@ koemoji の設定は環境変数で行います。この文書に、すべての
 モデルは `./data/models` に置かれ、キャッシュされます。
 
 - **起動時**: 取得するのは Silero VAD と、設定したエンジンのモデルだけです。`MODE=all` では両方を取得します。`MODE=capture` は VAD だけ、`MODE=worker` は `WORKER_ENGINES` のエンジンだけです。ほかのエンジンのモデルは、そのエンジンを設定して起動したときに取得されます。
-- **事前の取得**: `scripts/download-models.sh` を引数なしで実行すると、Silero VAD と、`sensevoice`、`reazon-ja-en`、`reazon-ja`、`qwen3-asr`、`whisper-small` の 5 エンジンを取得します。エンジン名を引数に渡すと、そのエンジンだけを取得します(例: `scripts/download-models.sh sensevoice reazon-ja`)。
-- **検証**: 起動時の取得も `scripts/download-models.sh` も、`app/src/main/resources/models.tsv` に固定した SHA-256 と一致したものだけをキャッシュに置きます。応答が止まったとき(接続は 30 秒、読み取りは 60 秒)や、途中で切れたとき、ハッシュが一致しないときは、エラーで終了します。`models.tsv` はエンジン名、展開先、アーカイブ名、ハッシュの対応表です。
+- **事前の取得**: `docker compose run --rm --no-deps koemoji download-models` を実行すると、`MODE` と `ASR_ENGINES`(`MODE=worker` では `WORKER_ENGINES`)の設定が使うモデルを取得して終了します。Discord には接続せず、キューの DB にも触れません。失敗すると 0 以外で終了します。
+- **検証**: 起動時の取得も `download-models` も、`app/src/main/resources/models.tsv` に固定した SHA-256 と一致したものだけをキャッシュに置きます。取得した版のハッシュはモデルの横の `.sha256` に記録し、`models.tsv` が変わったモデルは取り直します。応答が止まったとき(接続は 30 秒、読み取りは 60 秒)や、途中で切れたとき、ハッシュが一致しないときは、エラーで終了します。`models.tsv` はエンジン名、展開先、アーカイブ名、ハッシュの対応表です。
 
 ## Azure MAI-Transcribe-2-Streaming
 
@@ -64,7 +64,7 @@ koemoji の設定は環境変数で行います。この文書に、すべての
 
 | 変数 | 既定値 | 説明 |
 |---|---|---|
-| `ASR_PAD_MS` | `0` | ASR に渡す音声の前後に足す無音の長さ(同梱の `compose.yaml` は `300` に固定しています)。全エンジンの既定で、エンジン別に変えるには `ASR_PAD_MS_BY_ENGINE` を使います |
+| `ASR_PAD_MS` | `0` | ASR に渡す音声の前後に足す無音の長さ(同梱の `compose.yaml` は `300` に固定しています)。全エンジンの既定で、エンジン別に変えるには `ASR_PAD_MS_BY_ENGINE` を使います。長い発話では、入力が 30 秒を超えない分だけ足します |
 | `ASR_PAD_MS_BY_ENGINE` | (空) | エンジン別のパディング(ミリ秒)。`name:ms` のカンマ区切りで、例は `sensevoice:0,reazon-ja:600`。指定のないエンジンは `ASR_PAD_MS` を使います |
 | `ASR_NORMALIZE_ENGINES` | (空) | 音量正規化を有効にするエンジン(カンマ区切り)。空なら全エンジンで無効です |
 | `ASR_NORMALIZE_TARGET_DBFS` | `-20` | 正規化の目標 RMS(dBFS) |

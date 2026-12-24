@@ -30,7 +30,7 @@ printf 'DISCORD_TOKEN=%s\nUPDATE_CONTROL_SECRET=%s\n' '取得した Bot token' "
 docker compose up -d --build
 ```
 
-モデルは初回起動時に `./data/models` へ自動でダウンロードされます。起動時に取得するのは、VAD と、設定したエンジンのモデルだけです。事前に取得したいときは `scripts/download-models.sh` を使います(詳細は[設定](docs/configuration.md#モデルの取得))。
+モデルは初回起動時に `./data/models` へ自動でダウンロードされます。起動時に取得するのは、VAD と、設定したエンジンのモデルだけです。事前に取得したいときは `docker compose run --rm --no-deps koemoji download-models` を使います(詳細は[設定](docs/configuration.md#モデルの取得))。
 
 次に、Discord で、文字起こしを投稿したいテキストチャンネルで `/register` を一度実行します。`channel` で、投稿先のテキストチャンネルまたはニュースチャンネルを指定することもできます。
 

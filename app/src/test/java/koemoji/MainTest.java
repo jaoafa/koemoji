@@ -25,7 +25,9 @@ class MainTest {
   @Test void onlyTheReplaySubcommandIsKnown() {
     assertNull(Main.subcommandError(new String[] {}));
     assertNull(Main.subcommandError(new String[] {"replay", "--engines", "sensevoice"}));
-    assertEquals("Unknown subcommand: reply (known: replay)", Main.subcommandError(new String[] {"reply"}));
+    assertEquals("Unknown subcommand: reply (known: replay, download-models)", Main.subcommandError(new String[] {"reply"}));
+    assertNull(Main.subcommandError(new String[] {"download-models"}));
+    assertEquals("Unknown subcommand: download-models x (known: replay, download-models)", Main.subcommandError(new String[] {"download-models", "x"}));
   }
 
   @Test void validateRejectsUnknownEnginesAndEnginesWithoutWorker() throws Exception {
