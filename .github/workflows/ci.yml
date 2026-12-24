@@ -25,7 +25,6 @@ on:
       - synchronize
       - reopened
       - ready_for_review
-  merge_group:
   # 実 Discord の E2E だけを週 1 回(月曜 3:00 JST)動かす
   schedule:
     - cron: "0 18 * * 0"
@@ -43,23 +42,43 @@ jobs:
     # pull_request_target はベースのワークフローで fork のコードを動かさないよう、ここでは動かさない
     if: github.event_name != 'schedule' && github.event_name != 'pull_request_target'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: shellcheck e2e/run.sh e2e/fixtures/generate.sh scripts/*.sh
+      - run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667
+      # updater のイメージは、ここでしかビルドして起動しない
+      - run: |
+          docker build -q -f updater/Dockerfile -t koemoji-updater:ci .
+          docker run --rm --entrypoint sh koemoji-updater:ci -c 'docker compose version && cd /app && python3 -c "import updater"'
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           java-version: 25
           distribution: temurin
           cache: maven
       - run: python3 -m unittest discover -s updater/tests
-      - run: scripts/install-sherpa.sh
+      - id: sherpa-version
+        run: echo "version=$(grep -oP '<sherpa.version>\K[^<]+' pom.xml)" >> "$GITHUB_OUTPUT"
+      # sherpa-onnx の C++ のビルドは時間がかかるので、版、取得物のハッシュ、パッチが変わらなければ使い回す
+      - id: sherpa
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository/com/k2fsa
+          key: sherpa-${{ runner.os }}-${{ steps.sherpa-version.outputs.version }}-${{ hashFiles('scripts/install-sherpa.sh', 'patches/**') }}
+      - if: steps.sherpa.outputs.cache-hit != 'true'
+        run: scripts/install-sherpa.sh
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: data/models
+          key: test-models-${{ hashFiles('app/src/main/resources/models.tsv') }}
       # REQUIRE_MODEL_TESTS=1 のとき、モデルを要するテストはモデルを取得して必ず実行する(取得できなければスキップせず失敗する)。
       # sherpa-onnx の更新で確信度のパッチが壊れたら、ここで失敗する。
-      - run: mvn -B verify
+      - run: mvn -B -Pe2e verify
         env:
           REQUIRE_MODEL_TESTS: "1"
 
   # 実 Discord の E2E を動かすイベントだけを通す。fork の PR は、必須レビュアーつきの Environment の承認が要る(docker.yml と同じ形)。
-  # 同一リポジトリの PR と push と定期実行では environment が空になり、承認なしで通る。merge_group では動かさない。
+  # 同一リポジトリの PR と push と定期実行では environment が空になり、承認なしで通る。
   e2e-gate:
     name: E2E approval gate
     if: >-
@@ -151,7 +170,7 @@ jobs:
     # e2e-models は pull_request_target では skipped になる。それ以外では、キャッシュの用意に失敗したら動かさない
     if: ${{ !cancelled() && needs.e2e-gate.result == 'success' && needs.e2e-config.outputs.enabled == 'true' && contains(fromJSON('["success","skipped"]'), needs.e2e-models.result) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30  # 暫定値。PoC でジョブ全体の所要時間を測って見直す
+    timeout-minutes: 20  # 実測はモデルのキャッシュがあれば 3 分前後、長いときで 11 分
     environment: e2e
     # テスト用ギルドは 1 つなので、同時に 2 つ動かさない
     concurrency:

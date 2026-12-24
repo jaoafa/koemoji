@@ -22,7 +22,6 @@ on:
       - synchronize
       - reopened
       - closed
-  merge_group:
 
 concurrency:
   # pull_request と pull_request_target が同一グループになると互いをキャンセルしてしまうため
