@@ -10,6 +10,8 @@ import java.util.Map;
  * スレッドセーフではない。1 つのワーカースレッドだけが使う。
  */
 final class SessionBook<S> {
+  private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(SessionBook.class);
+
   interface Ops<S> {
     S open() throws Exception;
     boolean usable(S session);
@@ -35,6 +37,7 @@ final class SessionBook<S> {
     this.active = new LinkedHashMap<>(16, 0.75f, true) {
       @Override protected boolean removeEldestEntry(Map.Entry<String, Slot<S>> eldest) {
         if (size() <= maxActive) return false;
+        log.warn("more than {} concurrent utterances; closing the session of {}", maxActive, eldest.getKey());
         SessionBook.this.ops.close(eldest.getValue().session);
         return true;
       }

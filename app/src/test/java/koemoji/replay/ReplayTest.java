@@ -39,9 +39,8 @@ class ReplayTest {
 
     DummyEngine(boolean failing) { this.failing = failing; }
 
-    @Override public Capabilities capabilities() { return new Capabilities("dummy", false, 30, false); }
-    @Override public Result recognizePartial(float[] samples) { throw new UnsupportedOperationException(); }
-    @Override public Result recognizeFinal(float[] samples) {
+    @Override public Capabilities capabilities() { return new Capabilities("dummy", false); }
+    @Override public Result recognize(String utteranceId, float[] samples, boolean isFinal) {
       if (failing) throw new IllegalStateException("boom");
       seen.add(samples.length);
       float max = 0;
@@ -177,9 +176,8 @@ class ReplayTest {
     write("u1", pcm(32, QUARTER));
     write("u2", pcm(32, HALF));
     Replay.EngineFactory factory = (engine, c) -> new AsrEngine() {
-      @Override public Capabilities capabilities() { return new Capabilities("dummy", false, 30, false); }
-      @Override public Result recognizePartial(float[] samples) { throw new UnsupportedOperationException(); }
-      @Override public Result recognizeFinal(float[] samples) {
+      @Override public Capabilities capabilities() { return new Capabilities("dummy", false); }
+      @Override public Result recognize(String utteranceId, float[] samples, boolean isFinal) {
         return samples[0] == 0.25f ? new Result("あ", -1.5, 3) : new Result("い", 0, 0);
       }
       @Override public void close() {}
@@ -322,11 +320,12 @@ class ReplayTest {
     assertFalse(Files.exists(out));  // 認識に進む前の入力エラーでは、出力先を作らない
   }
 
-  @Test void anEngineFailureStopsTheRunAndNamesTheUtteranceAndCondition() throws Exception {
+  @Test void anEngineFailureIsReportedPerUtteranceAndTheSummaryIsStillWritten() throws Exception {
     threeUtterances();
     assertEquals(1, run(new Factory(true), Map.of(), "--engines", "sensevoice", "--pad-ms", "0", "--normalize", "off"));
     assertTrue(stderr().contains("u1") && stderr().contains("sensevoice/pad0/normoff") && stderr().contains("boom"), stderr());
-    try (Stream<Path> files = Files.list(out)) { assertEquals(List.of(), files.toList()); }
+    assertTrue(stderr().contains("u2") && stderr().contains("3 recognitions failed"), stderr());
+    assertTrue(Files.readString(out.resolve("summary.md")).contains("- failed recognitions: 3\n"));
   }
 
   @Test void anUnwritableOutputDirectoryFailsBeforeRecognition() throws Exception {

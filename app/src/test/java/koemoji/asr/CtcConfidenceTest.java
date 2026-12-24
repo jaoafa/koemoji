@@ -25,7 +25,7 @@ class CtcConfidenceTest {
 
     float[] samples = new WaveReader(dir.resolve("test_wavs").resolve(wav).toString()).getSamples();
     try (AsrEngine asr = AsrEngine.create(engine, c)) {
-      AsrEngine.Result result = asr.recognizeFinal(samples);
+      AsrEngine.Result result = asr.recognize(null, samples, true);
       assertFalse(result.text().isBlank(), engine + " recognized no text");
       assertTrue(result.scoredTokenCount() > 0, engine + " returned no confidence: " + result);
       double average = result.logProbabilitySum() / result.scoredTokenCount();

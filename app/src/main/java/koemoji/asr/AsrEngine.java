@@ -13,15 +13,11 @@ public interface AsrEngine extends AutoCloseable {
 
   record Result(String text, double logProbabilitySum, int scoredTokenCount) {}
 
-  record Capabilities(String name, boolean nativeStreaming, int maxInputSeconds, boolean punctuation) {}
+  record Capabilities(String name, boolean nativeStreaming) {}
 
   Capabilities capabilities();
-  Result recognizePartial(float[] samples);
-  Result recognizeFinal(float[] samples);
-
-  /** 発話をまたいで状態を持つエンジン向け。{@code utteranceId} は同じ発話のジョブで共通で、replay など不明なときは null。 */
-  default Result recognizePartial(String utteranceId, float[] samples) { return recognizePartial(samples); }
-  default Result recognizeFinal(String utteranceId, float[] samples) { return recognizeFinal(samples); }
+  /** {@code utteranceId} は同じ発話のジョブで共通で、発話をまたいで状態を持つエンジンが使う。replay など不明なときは null。 */
+  Result recognize(String utteranceId, float[] samples, boolean isFinal);
 
   @Override void close();
 

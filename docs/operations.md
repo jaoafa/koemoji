@@ -102,11 +102,13 @@ docker compose run --rm koemoji replay \
 | `--engines` | ○ | 再認識するエンジン(カンマ区切り) |
 | `--queue-db` | | `queue.db`。指定すると、対象の発話と読み込むバイト数を `queue.db` から決め、保存時の認識結果も比較します。省略すると、`--audio-dir` の `*.pcm` 全体を対象にします |
 | `--reference` | | 正解の文字起こし。UTF-8 で、1 行に `utterance_id`、TAB、本文の順に書きます。指定すると CER を出します |
-| `--pad-ms` | | 前後に足す無音の長さ(ミリ秒)の候補。カンマ区切り。省略すると、エンジンごとの環境設定(`ASR_PAD_MS`、`ASR_PAD_MS_BY_ENGINE`)を使います |
+| `--pad-ms` | | 前後に足す無音の長さ(ミリ秒)の候補。カンマ区切り。省略すると、エンジンごとの環境設定(`ASR_PAD_MS`、`ASR_PAD_MS_BY_ENGINE`)を使います。前処理を掛けない `azure-mai-transcribe-2` は、`--pad-ms` と `--normalize` に関係なく 1 条件です |
 | `--normalize` | | 音量正規化の候補(`off`、`on`)。カンマ区切り。省略すると、エンジンごとの環境設定(`ASR_NORMALIZE_ENGINES`)を使います |
 | `--limit` | | 先頭から数えて、この件数の発話だけを対象にします |
 | `--top` | | 不一致の大きい発話を何件載せるか(既定 `20`) |
 | `--out` | | 結果の出力先(既定 `replay-out`)。存在しないか、空のディレクトリだけ指定できます |
+
+一部の発話の読み込みや認識に失敗しても、残りを処理して結果を書き出し、終了コード `1` で終了します。
 
 条件は、エンジン、`--pad-ms`、`--normalize` のすべての組み合わせです(`<engine>/pad<ms>/norm<on|off>`)。`--queue-db` を指定したときは、保存時の認識結果(`saved/<engine>`)も条件に加わります。
 

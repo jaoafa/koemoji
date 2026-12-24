@@ -2,6 +2,7 @@ package koemoji.replay;
 
 import koemoji.Config;
 import koemoji.asr.AsrEngine;
+import koemoji.asr.AzureMaiStreamingEngine;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -55,6 +56,10 @@ public record ReplayArgs(Path audioDir, List<String> engines, Path queueDb, Path
     Config base = Config.of(env);
     var out = new ArrayList<Condition>();
     for (String engine : engines) {
+      if (engine.equals(AzureMaiStreamingEngine.NAME)) {  // 前処理が掛からないので、条件を分けても同じ認識の繰り返しになる
+        out.add(new Condition(engine, 0, false, false));
+        continue;
+      }
       List<Integer> pads = padMs != null ? padMs : List.of(base.padMsFor(engine));
       List<Boolean> norms = normalize != null ? normalize : List.of(base.normalizes(engine));
       for (int pad : pads) for (boolean norm : norms) out.add(new Condition(engine, pad, norm, false));

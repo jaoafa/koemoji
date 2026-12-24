@@ -34,9 +34,8 @@ class WorkerLoopTest {
   private final CountDownLatch release = new CountDownLatch(1);
 
   private final AsrEngine engine = new AsrEngine() {
-    @Override public Capabilities capabilities() { return new Capabilities(ENGINE, false, 30, true); }
-    @Override public Result recognizePartial(float[] samples) { return recognizeFinal(samples); }
-    @Override public Result recognizeFinal(float[] samples) { calls.incrementAndGet(); return recognizer.apply(samples); }
+    @Override public Capabilities capabilities() { return new Capabilities(ENGINE, false); }
+    @Override public Result recognize(String utteranceId, float[] samples, boolean isFinal) { calls.incrementAndGet(); return recognizer.apply(samples); }
     @Override public void close() {}
   };
 

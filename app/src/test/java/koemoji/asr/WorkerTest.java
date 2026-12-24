@@ -128,6 +128,13 @@ class WorkerTest {
     assertEquals(4 + 2 * 4800, Worker.preprocess(x, c, "sensevoice").length);
   }
 
+  @Test void paddingIsCutSoThatTheInputStaysWithinTheEngineLimit() {
+    int limit = AsrEngine.MAX_INPUT_SECONDS * 16_000;
+    assertEquals(limit, Worker.pad(new float[limit - 1600], 300).length);
+    assertEquals(limit, Worker.pad(new float[limit], 300).length);
+    assertEquals(16_000 + 2 * 4_800, Worker.pad(new float[16_000], 300).length);
+  }
+
   private static final class RecordingEngine implements AsrEngine {
     final java.util.List<String> calls = new java.util.ArrayList<>();
     final java.util.List<Float> peaks = new java.util.ArrayList<>();
@@ -135,9 +142,8 @@ class WorkerTest {
 
     RecordingEngine(Result result) { this.result = result; }
 
-    @Override public Capabilities capabilities() { return new Capabilities("recording", false, 30, false); }
-    @Override public Result recognizePartial(float[] samples) { return record("partial", samples); }
-    @Override public Result recognizeFinal(float[] samples) { return record("final", samples); }
+    @Override public Capabilities capabilities() { return new Capabilities("recording", false); }
+    @Override public Result recognize(String utteranceId, float[] samples, boolean isFinal) { return record(isFinal ? "final" : "partial", samples); }
     @Override public void close() {}
 
     private Result record(String kind, float[] samples) {

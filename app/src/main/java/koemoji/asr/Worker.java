@@ -147,7 +147,7 @@ public final class Worker {
     var discarded = new AsrEngine.Result("", 0, 0);
     if (peak(raw) < c.minPeak()) return discarded;
     float[] pcm = engine.capabilities().nativeStreaming() ? raw : preprocess(raw, c, engineName);
-    AsrEngine.Result result = isFinal ? engine.recognizeFinal(utteranceId, pcm) : engine.recognizePartial(utteranceId, pcm);
+    AsrEngine.Result result = engine.recognize(utteranceId, pcm, isFinal);
     boolean lowConfidence = result.scoredTokenCount() > 0
         && result.logProbabilitySum() / result.scoredTokenCount() < c.minAvgLogProbFor(engineName);
     return lowConfidence ? discarded : result;
@@ -183,7 +183,7 @@ public final class Worker {
 
   /** 前後に無音を足す。音声が突然始まる・終わると、先頭や末尾の音を落とすモデルがあるため。 */
   public static float[] pad(float[] x, int ms) {
-    int n = ms * 16;
+    int n = Math.min(ms * 16, (AsrEngine.MAX_INPUT_SECONDS * 16_000 - x.length) / 2);  // 長い発話は、入力の上限を超えない分だけ足す
     if (n <= 0) return x;
     float[] out = new float[x.length + 2 * n];
     System.arraycopy(x, 0, out, n, x.length);

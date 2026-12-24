@@ -57,9 +57,8 @@ class UpdateDrainTest {
 
   private Worker startFakeWorker() throws Exception {
     AsrEngine engine = new AsrEngine() {
-      @Override public Capabilities capabilities() { return new Capabilities("fake", false, 30, true); }
-      @Override public Result recognizePartial(float[] samples) { return recognizeFinal(samples); }
-      @Override public Result recognizeFinal(float[] samples) { return new Result("text", 0, 0); }
+      @Override public Capabilities capabilities() { return new Capabilities("fake", false); }
+      @Override public Result recognize(String utteranceId, float[] samples, boolean isFinal) { return new Result("text", 0, 0); }
       @Override public void close() {}
     };
     var worker = Worker.start(c, db, (name, config) -> engine);
