@@ -1,5 +1,6 @@
 package koemoji.replay;
 
+import koemoji.TextDiff;
 import koemoji.Config;
 import koemoji.asr.AsrEngine;
 import koemoji.asr.AsrEngine.Result;

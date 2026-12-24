@@ -412,7 +412,7 @@ public final class Db {
         }
       }
       if (texts.size() < 2) return OptionalDouble.empty();
-      double agreement = koemoji.replay.TextDiff.agreement(texts);
+      double agreement = koemoji.TextDiff.agreement(texts);
       try (var p = c.prepareStatement("INSERT OR REPLACE INTO utterance_quality(utterance_id, agreement, low_agreement, engines, computed_at) VALUES(?,?,?,?,?)")) {
         p.setString(1, utt); p.setDouble(2, agreement); p.setInt(3, agreement < lowThreshold ? 1 : 0);
         p.setInt(4, texts.size()); p.setLong(5, System.currentTimeMillis());

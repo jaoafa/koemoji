@@ -1,4 +1,4 @@
-package koemoji.replay;
+package koemoji;
 
 import java.text.Normalizer;
 import java.util.Locale;
