@@ -21,7 +21,7 @@ class UserPipelinePartialIntervalTest {
   private UserPipeline p;
 
   private void start(Map<String, String> extra) throws Exception {
-    var tmp = Files.createTempDirectory("cwpartial");
+    var tmp = koemoji.TestDirs.create("cwpartial");
     var env = new java.util.HashMap<>(Map.of("AUDIO_DIR", tmp.resolve("audio").toString(), "QUEUE_DB", tmp.resolve("q.db").toString(),
         "ASR_ENGINES", "a,b"));
     env.putAll(extra);

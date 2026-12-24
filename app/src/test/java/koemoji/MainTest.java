@@ -12,7 +12,7 @@ import org.junit.jupiter.api.Test;
 
 class MainTest {
   private static Config config(Map<String, String> extra) throws Exception {
-    var tmp = Files.createTempDirectory("cwmain");
+    var tmp = koemoji.TestDirs.create("cwmain");
     var env = new HashMap<>(extra);
     env.put("AUDIO_DIR", tmp.resolve("audio").toString());
     env.put("QUEUE_DB", tmp.resolve("q.db").toString());

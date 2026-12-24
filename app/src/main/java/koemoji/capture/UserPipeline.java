@@ -59,7 +59,7 @@ public final class UserPipeline implements Closeable {
   private String utt;
   private long utteranceStartedAtMs;
   private Path path;
-  private OutputStream out;
+  OutputStream out;
   private long bytes;
   private int rev;
   private long lastAudioMs;

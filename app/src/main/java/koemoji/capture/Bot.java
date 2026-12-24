@@ -34,14 +34,14 @@ import org.slf4j.LoggerFactory;
 public final class Bot extends ListenerAdapter {
   private static final Logger log = LoggerFactory.getLogger(Bot.class);
 
-  private static final long IDLE_EVICT_MS = 5 * 60_000;
+  long idleEvictMs = 5 * 60_000;
 
   private final Config c;
   private final Db db;
-  private final Map<Long, Handler> handlers = new ConcurrentHashMap<>();
+  final Map<Long, Handler> handlers = new ConcurrentHashMap<>();
   private final ScheduledExecutorService sched = Executors.newScheduledThreadPool(2);
   private final ExecutorService writer = Executors.newSingleThreadExecutor(r -> Thread.ofPlatform().daemon().name("capture-db").unstarted(r));
-  private volatile JDA jda;
+  volatile JDA jda;  // テストは偽の JDA を差し込む
   private final Transcripts transcripts;
   private volatile boolean draining;
   private volatile Long e2eGuildId;
@@ -103,12 +103,14 @@ public final class Bot extends ListenerAdapter {
     ).queue();
     // ChatWatcher はサーバーごとに /chatwatcher を登録していた。koemoji はグローバルコマンドだけを定義するので、古いコマンドを消す
     jda.getGuilds().forEach(g -> g.updateCommands().queue(null, err -> log.warn("could not clear guild commands of {}", g.getId(), err)));
-    sched.scheduleWithFixedDelay(() -> guard(() -> handlers.values().forEach(Handler::tick)), 100, 100, TimeUnit.MILLISECONDS);
+    sched.scheduleWithFixedDelay(() -> guard(this::tickHandlers), 100, 100, TimeUnit.MILLISECONDS);
     sched.scheduleWithFixedDelay(() -> guard(transcripts::apply), 250, 250, TimeUnit.MILLISECONDS);
     syncVoiceChannels();
     c.e2e().ifPresent(this::startE2e);
     log.info("bot ready as {}", jda.getSelfUser().getName());
   }
+
+  void tickHandlers() { handlers.values().forEach(Handler::tick); }
 
   private OptionData engineOption(String description) {
     var option = new OptionData(OptionType.STRING, "engine", description, false);
@@ -242,7 +244,7 @@ public final class Bot extends ListenerAdapter {
   }
 
   /** 再起動後と drain の解除後に、登録済みのサーバーごとの参加先を、今の入室状況に合わせる。 */
-  private void syncVoiceChannels() {
+  void syncVoiceChannels() {
     if (draining) return;
     for (Guild g : jda.getGuilds()) {
       try {
@@ -346,6 +348,9 @@ public final class Bot extends ListenerAdapter {
   /** どこにも参加していなければ参加し、人間の多いチャンネルへ追従し、最後の人間が抜けたら退出する。 */
   @Override public void onGuildVoiceUpdate(GuildVoiceUpdateEvent e) {
     Guild g = e.getGuild();
+    // E2E や運用で、koemoji 自身の接続の変化を追えるようにする
+    if (e.getMember().equals(g.getSelfMember()))
+      log.info("voice state guild={} left={} joined={}", g.getId(), channelId(e.getChannelLeft()), channelId(e.getChannelJoined()));
     if (e.getMember().getUser().isBot()) {
       if (!draining && e.getMember().equals(g.getSelfMember()) && e.getChannelJoined() == null) disconnect(g);
       return;
@@ -361,12 +366,14 @@ public final class Bot extends ListenerAdapter {
     }
   }
 
+  private static String channelId(AudioChannel ch) { return ch == null ? "-" : ch.getId(); }
+
   /** JDA の音声を受け取り、ユーザーごとのパイプラインへ振り分ける。 */
-  private final class Handler implements AudioReceiveHandler {
+  final class Handler implements AudioReceiveHandler {
     private final Guild guild;
-    private final Map<Long, UserPipeline> users = new ConcurrentHashMap<>();
+    final Map<Long, UserPipeline> users = new ConcurrentHashMap<>();
     private final Map<Long, String> usernames = new ConcurrentHashMap<>();
-    private boolean accepting = true;
+    boolean accepting = true;
 
     Handler(Guild g) { this.guild = g; }
 
@@ -388,7 +395,7 @@ public final class Bot extends ListenerAdapter {
         try { p.tick(); } catch (Throwable t) { log.warn("tick failed", t); }  // 1 人の失敗で他のユーザーの処理を止めない
       });
       users.values().removeIf(p -> {
-        if (!p.idle(IDLE_EVICT_MS)) return false;
+        if (!p.idle(idleEvictMs)) return false;
         p.close();
         return true;
       });

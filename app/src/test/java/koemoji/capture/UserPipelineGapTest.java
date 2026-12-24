@@ -31,7 +31,7 @@ class UserPipelineGapTest {
   private UserPipeline p;
 
   @BeforeEach void setUp() throws Exception {
-    var tmp = Files.createTempDirectory("cwgap");
+    var tmp = koemoji.TestDirs.create("cwgap");
     var env = Map.of("AUDIO_DIR", tmp.resolve("audio").toString(), "QUEUE_DB", tmp.resolve("q.db").toString(), "ASR_ENGINES", "a");
     c = Config.of(env::get);
     Files.createDirectories(c.audioDir());

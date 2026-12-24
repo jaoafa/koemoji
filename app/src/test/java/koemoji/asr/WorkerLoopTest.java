@@ -40,7 +40,7 @@ class WorkerLoopTest {
   };
 
   @BeforeEach void setUp() throws Exception {
-    dir = Files.createTempDirectory("cwworker");
+    dir = koemoji.TestDirs.create("cwworker");
     c = Config.of(Map.of("AUDIO_DIR", dir.resolve("audio").toString(), "QUEUE_DB", dir.resolve("q.db").toString(),
         "WORKER_ENGINES", ENGINE, "ASR_ENGINES", ENGINE, "RETRY_MAX", "2", "RETRY_BACKOFF_MS", "1")::get);
     Files.createDirectories(c.audioDir());

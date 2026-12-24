@@ -82,7 +82,7 @@ class TranscriptsTest {
   private void start(String engines) throws Exception { start(engines, null); }
 
   private void start(String engines, String format) throws Exception {
-    var tmp = Files.createTempDirectory("cwtr");
+    var tmp = koemoji.TestDirs.create("cwtr");
     queueDb = tmp.resolve("q.db");
     Map<String, String> env = Map.of("AUDIO_DIR", tmp.resolve("audio").toString(), "QUEUE_DB", queueDb.toString(), "ASR_ENGINES", engines);
     if (format != null) { env = new java.util.HashMap<>(env); env.put("MESSAGE_FORMAT", format); }
@@ -332,8 +332,8 @@ class TranscriptsTest {
   @Test void utterancesOutsideTheJoinWindowCreateANewMessage() throws Exception {
     t.register("u1", 1, 42, System.currentTimeMillis(), "bob");
     resultFor("u1", "a", 1, true, "hello");
-    Thread.sleep(1250);
-    t.register("u2", 1, 42, System.currentTimeMillis(), "bob");
+    clock.addAndGet(1250);
+    t.register("u2", 1, 42, clock.get(), "bob");
     resultFor("u2", "a", 1, true, "world");
 
     assertEquals(List.of("send:`bob`: `hello`", "send:`bob`: `world`"), calls);

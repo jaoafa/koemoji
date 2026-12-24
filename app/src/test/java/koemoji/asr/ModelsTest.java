@@ -43,7 +43,7 @@ class ModelsTest {
   }
 
   @Test void extractDropsTheTopLevelDirectory() throws Exception {
-    Path dest = Files.createTempDirectory("cwm").resolve("model");
+    Path dest = koemoji.TestDirs.create("cwm").resolve("model");
     Models.extract(new ByteArrayInputStream(archive("top/", null, "top/tokens.txt", "abc", "top/sub/a.onnx", "x")), dest);
     assertEquals("abc", Files.readString(dest.resolve("tokens.txt")));
     assertTrue(Files.exists(dest.resolve("sub/a.onnx")));
@@ -53,13 +53,13 @@ class ModelsTest {
   }
 
   @Test void extractRejectsPathsEscapingTheDestination() throws Exception {
-    Path dest = Files.createTempDirectory("cwm").resolve("model");
+    Path dest = koemoji.TestDirs.create("cwm").resolve("model");
     assertThrows(IOException.class, () -> Models.extract(new ByteArrayInputStream(archive("top/../../evil.txt", "x")), dest));
     assertFalse(Files.exists(dest.getParent().resolve("evil.txt")));
   }
 
   @Test void existingModelsAreNotDownloadedAgain() throws Exception {
-    Path dir = Files.createTempDirectory("cwm");
+    Path dir = koemoji.TestDirs.create("cwm");
     Files.createDirectories(dir.resolve("sensevoice"));
     Files.writeString(dir.resolve("silero_vad.onnx"), "stub");
     var env = Map.of("MODELS_DIR", dir.toString(), "VAD_MODEL", dir.resolve("silero_vad.onnx").toString(), "ASR_ENGINES", "sensevoice");
@@ -68,7 +68,7 @@ class ModelsTest {
   }
 
   @Test void workerOnlyModeSkipsTheVadModel() throws Exception {
-    Path dir = Files.createTempDirectory("cwm");
+    Path dir = koemoji.TestDirs.create("cwm");
     Files.createDirectories(dir.resolve("sensevoice"));
     var env = Map.of("MODE", "worker", "MODELS_DIR", dir.toString(), "VAD_MODEL", dir.resolve("silero_vad.onnx").toString());
     Models.ensure(Config.of(env::get));
@@ -76,7 +76,7 @@ class ModelsTest {
   }
 
   @Test void extractAcceptsADestinationThatIsNotNormalized() throws Exception {
-    Path base = Files.createTempDirectory("cwm");
+    Path base = koemoji.TestDirs.create("cwm");
     Path dest = base.resolve("x/../model");  // MODELS_DIR=./models のような相対表記
     Models.extract(new ByteArrayInputStream(archive("top/", null, "top/tokens.txt", "abc")), dest);
     assertEquals("abc", Files.readString(base.resolve("model/tokens.txt")));
@@ -118,7 +118,7 @@ class ModelsTest {
     server.setExecutor(pool);
     server.start();
     try {
-      Path dir = Files.createTempDirectory("cwm");
+      Path dir = koemoji.TestDirs.create("cwm");
       var env = Map.of("MODELS_DIR", dir.toString(), "VAD_MODEL", dir.resolve("silero_vad.onnx").toString(), "ASR_ENGINES", "sensevoice");
       var src = new Models.Source("http://127.0.0.1:" + server.getAddress().getPort() + "/", Duration.ofSeconds(5), read, table());
       check.run(src, Config.of(env::get), dir);

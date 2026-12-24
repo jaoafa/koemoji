@@ -26,7 +26,7 @@ class UpdateDrainTest {
   private final AtomicReference<Throwable> background = new AtomicReference<>();
 
   @BeforeEach void setUp() throws Exception {
-    var dir = Files.createTempDirectory("cwdrain");
+    var dir = koemoji.TestDirs.create("cwdrain");
     c = Config.of(Map.of("AUDIO_DIR", dir.resolve("audio").toString(), "QUEUE_DB", dir.resolve("q.db").toString(),
         "WORKER_ENGINES", "fake", "ASR_ENGINES", "fake", "RETRY_MAX", "2", "RETRY_BACKOFF_MS", "1")::get);
     Files.createDirectories(c.audioDir());

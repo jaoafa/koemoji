@@ -14,7 +14,7 @@ import org.junit.jupiter.api.Test;
 
 class UserPipelineUserIdTest {
   @Test void everyPartialAndFinalJobCarriesTheSpeakersId() throws Exception {
-    var tmp = Files.createTempDirectory("cwuserid");
+    var tmp = koemoji.TestDirs.create("cwuserid");
     var queueDb = tmp.resolve("q.db");
     var env = Map.of("AUDIO_DIR", tmp.resolve("audio").toString(), "QUEUE_DB", queueDb.toString(), "ASR_ENGINES", "a,b");
     var c = Config.of(env::get);
