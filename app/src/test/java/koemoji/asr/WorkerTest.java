@@ -252,4 +252,9 @@ class WorkerTest {
     assertThrows(IllegalStateException.class, () -> worker.tryClaim(() -> { throw new IllegalStateException("db busy"); }));
     assertTrue(worker.isIdle());
   }
+
+  @Test void inputLongerThanTheEngineLimitIsCutToIt() {
+    assertEquals(480_000, Worker.pad(new float[480_256], 300).length);
+    assertEquals(480_000, Worker.pad(new float[480_256], 0).length);
+  }
 }

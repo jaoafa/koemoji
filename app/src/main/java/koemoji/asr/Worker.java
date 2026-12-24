@@ -8,6 +8,7 @@ import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.file.*;
+import java.util.Arrays;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Supplier;
@@ -216,7 +217,9 @@ public final class Worker {
 
   /** 前後に無音を足す。音声が突然始まる・終わると、先頭や末尾の音を落とすモデルがあるため。 */
   public static float[] pad(float[] x, int ms) {
-    int n = Math.min(ms * 16, (AsrEngine.MAX_INPUT_SECONDS * 16_000 - x.length) / 2);  // 長い発話は、入力の上限を超えない分だけ足す
+    int max = AsrEngine.MAX_INPUT_SECONDS * 16_000;
+    if (x.length > max) return Arrays.copyOf(x, max);  // 発話は VAD の窓の単位で切るので、上限をわずかに超える
+    int n = Math.min(ms * 16, (max - x.length) / 2);  // 長い発話は、入力の上限を超えない分だけ足す
     if (n <= 0) return x;
     float[] out = new float[x.length + 2 * n];
     System.arraycopy(x, 0, out, n, x.length);

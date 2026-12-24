@@ -179,6 +179,41 @@ class AzureMaiStreamingEngineSessionTest {
     assertTrue(server.sockets.stream().allMatch(s -> s.closed));
   }
 
+  @Test void timeoutOnAReusedSessionIsNotRetriedImmediately() {
+    engine.recognize("u0", samples(3200), true);
+    server.ignoreCommit = true;
+
+    var e = assertThrows(IllegalStateException.class, () -> engine.recognize("u1", samples(3200), true));
+
+    assertInstanceOf(TimeoutException.class, e.getCause());
+    assertEquals(1, server.sockets.size());
+  }
+
+  @Test void interruptStopsWithoutARetryAndStaysSet() {
+    engine.recognize("u0", samples(3200), true);
+    server.ignoreCommit = true;
+    Thread.currentThread().interrupt();
+    try {
+      var e = assertThrows(IllegalStateException.class, () -> engine.recognize("u1", samples(3200), true));
+      assertInstanceOf(InterruptedException.class, e.getCause());
+      assertEquals(1, server.sockets.size());
+      assertTrue(server.sockets.get(0).closed);
+      assertTrue(Thread.currentThread().isInterrupted());
+    } finally {
+      Thread.interrupted();
+    }
+  }
+
+  @Test void connectionEstablishedAfterTheTimeoutIsAborted() {
+    var pending = new CompletableFuture<WebSocket>();
+    try (var late = new AzureMaiStreamingEngine(Config.of(Map.<String, String>of()::get), ENV::get, listener -> pending, 50, 50)) {
+      assertThrows(IllegalStateException.class, () -> late.recognize("u1", samples(3200), true));
+      var socket = new FakeSocket(server, 0, null);
+      pending.complete(socket);
+      assertTrue(socket.closed);
+    }
+  }
+
   @Test void connectionWithoutSessionCreatedTimesOutWithoutAnImmediateRetry() {
     server.withholdCreated = true;
 

@@ -32,7 +32,7 @@ class ReplayTest {
   ByteArrayOutputStream stdout, stderr;
 
   /** パディングで長さ、正規化で最大振幅が変わるので、条件ごとに違う文字列を返す。 */
-  static final class DummyEngine implements AsrEngine {
+  static class DummyEngine implements AsrEngine {
     final List<Integer> seen = new ArrayList<>();
     boolean closed;
     final boolean failing;
@@ -96,6 +96,33 @@ class ReplayTest {
     write("u1", pcm(32, QUARTER));
     write("u2", pcm(32, HALF));
     write("u3", pcm(32, THREE_QUARTERS));
+  }
+
+  @Test void anEngineThatCannotBeCreatedKeepsTheResultsOfTheOthers() throws Exception {
+    threeUtterances();
+    var working = new Factory(false);
+    Replay.EngineFactory factory = (engine, c) -> {
+      if (engine.equals("parakeet-ja")) throw new IllegalStateException("no model");
+      return working.create(engine, c);
+    };
+    assertEquals(1, run(factory, Map.of(), "--engines", "sensevoice,parakeet-ja", "--pad-ms", "0", "--normalize", "off"));
+    assertTrue(read("utterances.tsv").contains("sensevoice/pad0/normoff"), read("utterances.tsv"));
+    assertTrue(stderr().contains("Cannot create engine parakeet-ja"), stderr());
+    assertTrue(stdout().contains("- failed recognitions: 1\n"), stdout());
+  }
+
+  @Test void audioThatCannotBeReadDoesNotLoseTheOtherResults() throws Exception {
+    threeUtterances();
+    Replay.EngineFactory factory = (engine, c) -> new DummyEngine(false) {
+      @Override public Result recognize(String utteranceId, float[] samples, boolean isFinal) {
+        try { Files.deleteIfExists(audio.resolve("u2.pcm")); }
+        catch (java.io.IOException e) { throw new java.io.UncheckedIOException(e); }
+        return super.recognize(utteranceId, samples, isFinal);
+      }
+    };
+    assertEquals(1, run(factory, Map.of(), "--engines", "sensevoice", "--pad-ms", "0", "--normalize", "off"));
+    assertTrue(stderr().contains("Cannot read audio of utterance u2"), stderr());
+    assertTrue(read("utterances.tsv").contains("u3\t"), read("utterances.tsv"));
   }
 
   @Test void discardsNearSilentUtterancesUnlessThePeakThresholdIsZero() throws Exception {

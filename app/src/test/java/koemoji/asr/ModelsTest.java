@@ -158,6 +158,54 @@ class ModelsTest {
     });
   }
 
+  @Test void concurrentRefetchesOfAnOutdatedCacheNeverLeaveItIncomplete() throws Exception {
+    var names = new String[400];
+    for (int i = 0; i < names.length; i += 2) {
+      names[i] = "top/f" + i;
+      names[i + 1] = "x";
+    }
+    byte[] body = archive(names);
+    var table = Map.of("sensevoice", new ModelTable.Entry("sensevoice", "sv-archive", sha256(body)));
+    withServer(x -> respond(x, body, body.length), Duration.ofSeconds(5), (src, c, dir) -> {
+      var source = new Models.Source(src.base(), src.connect(), src.read(), table);
+      var pool = Executors.newFixedThreadPool(4);
+      try {
+        for (int round = 0; round < 60; round++) {
+          Files.createDirectories(dir.resolve("sensevoice"));
+          Files.writeString(dir.resolve("sensevoice/.sha256"), "0".repeat(64));
+          var tasks = java.util.Collections.nCopies(4, java.util.concurrent.Executors.callable(() -> Models.ensureWorkers(c, source)));
+          for (var f : pool.invokeAll(tasks)) f.get();
+          try (var ls = Files.list(dir.resolve("sensevoice"))) {
+            assertEquals(201, ls.count(), "200 files and the marker in round " + round);
+          }
+          assertNoPartLeft(dir);
+        }
+      } finally {
+        pool.shutdownNow();
+      }
+    });
+  }
+
+  @Test void anUnrecordedCacheOfALaterModelVersionIsDownloadedAgain() throws Exception {
+    withServer(x -> respond(x, GOOD_ARCHIVE, GOOD_ARCHIVE.length), Duration.ofSeconds(5), (src, c, dir) -> {
+      Files.createDirectories(dir.resolve("sensevoice"));
+      Files.writeString(dir.resolve("sensevoice/tokens.txt"), "old");
+      Models.ensureWorkers(c, src);
+      assertEquals("abc", Files.readString(dir.resolve("sensevoice/tokens.txt")));
+    });
+  }
+
+  @Test void onlyStaleWorkDirectoriesAreRemoved() throws Exception {
+    withServer(x -> respond(x, GOOD_ARCHIVE, GOOD_ARCHIVE.length), Duration.ofSeconds(5), (src, c, dir) -> {
+      Path stale = Files.createDirectory(dir.resolve("sensevoice.part-stale"));
+      Path running = Files.createDirectory(dir.resolve("sensevoice.part-running"));
+      Files.setLastModifiedTime(stale, java.nio.file.attribute.FileTime.from(java.time.Instant.now().minus(Duration.ofDays(2))));
+      Models.ensureWorkers(c, src);
+      assertFalse(Files.exists(stale));
+      assertTrue(Files.exists(running));
+    });
+  }
+
   @Test void aMatchingVadFileIsCommitted() throws Exception {
     withServer(x -> respond(x, VAD_BYTES, VAD_BYTES.length), Duration.ofSeconds(5), (src, c, dir) -> {
       Models.ensureCapture(c, src);

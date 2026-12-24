@@ -211,14 +211,21 @@ public final class Replay {
         }
         if (++done % PROGRESS_EVERY == 0) err.println(engine + ": " + done + "/" + replayed.size());
       }
+    } catch (EngineUnavailableException e) {
+      failures.add(e.getMessage());
+      err.println(e.getMessage());
     }
+  }
+
+  private static final class EngineUnavailableException extends IllegalStateException {
+    EngineUnavailableException(String message, Throwable cause) { super(message, cause); }
   }
 
   private static AsrEngine create(EngineFactory factory, String engine, Function<String, String> env) {
     try {
       return factory.create(engine, ReplayArgs.engineConfig(env, engine));
     } catch (Exception e) {
-      throw new IllegalStateException("Cannot create engine " + engine + ": " + e, e);
+      throw new EngineUnavailableException("Cannot create engine " + engine + ": " + e, e);
     }
   }
 

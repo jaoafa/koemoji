@@ -35,6 +35,18 @@ public final class Models {
 
   private static final String MARKER = ".sha256";
 
+  /** 版の記録を始めた時点の対応表のハッシュ。記録がないキャッシュはこの版なので、足さない。 */
+  private static final Set<String> UNRECORDED = Set.of(
+      "7d1efa2138a65b0b488df37f8b89e3d91a60676e416f515b952358d83dfd347e",
+      "dc03758608c0280e2cbcaac4597467ffcf846ae0b06436f1706738a11da86f5d",
+      "e0981d0d5d7b446d41010831b59091ebf57d2aa7b79980f67ca37af460b5842d",
+      "393f8a14e2f5fb96746aaab342997a40641001fbd5bf9592a080a8329178ee96",
+      "486a46afbb7ba798507190ffe02fea2dd726049af212e774537efac6afb210a6",
+      "b11acbbcd660b44a8e0df33724feb5aaa709cf65668f2823d59f656312544f22",
+      "4b0a800ef29f4f4c8667339bf6f60d5bfdc2852ddc9dc5741aea65b6f8d1306b",
+      "7346b00ffe42396fff5c96d11892f0d4d72ac11418d47c5a8ada2b0f6ac8d27b",
+      "9e2449e1087496d8d4caba907f23e0bd3f78d91fa552479bb9c23ac09cbb1fd6");
+
   private Models() {}
 
   public static void ensure(Config c) {
@@ -100,7 +112,7 @@ public final class Models {
     try {
       download(src, pinned.archive() + ".tar.bz2", pinned.sha256(), in -> extract(in, tmp));
       Files.writeString(tmp.resolve(MARKER), pinned.sha256());
-      if (Files.isDirectory(target) && !cached(marker, pinned)) deleteTree(target);
+      if (Files.isDirectory(target) && !cached(marker, pinned)) discard(c.modelsDir(), pinned.dir(), target);
       try {
         Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
       } catch (IOException ex) {
@@ -113,18 +125,40 @@ public final class Models {
     }
   }
 
-  /** 取得済みのキャッシュが対応表の版かを返す。記録がないキャッシュは、現在の版とみなして記録する(全モデルの取り直しを避ける)。 */
+  /** 取得済みのキャッシュが対応表の版かを返す。 */
   private static boolean cached(Path marker, ModelTable.Entry pinned) throws IOException {
-    if (Files.exists(marker)) return Files.readString(marker).strip().equals(pinned.sha256());
-    Files.writeString(marker, pinned.sha256());
-    return true;
+    try {
+      if (Files.exists(marker)) return Files.readString(marker).strip().equals(pinned.sha256());
+      if (!UNRECORDED.contains(pinned.sha256())) return false;
+      Files.writeString(marker, pinned.sha256());
+      return true;
+    } catch (NoSuchFileException e) {
+      return false;  // 別のプロセスが、古いキャッシュを退避している
+    }
+  }
+
+  /** 別のプロセスが同じ場所へ確定し直すので、その場では消さずに、名前を変えてから消す。 */
+  private static void discard(Path parent, String name, Path target) throws IOException {
+    Path old = partPath(parent, name);
+    try {
+      Files.move(target, old, StandardCopyOption.ATOMIC_MOVE);
+    } catch (NoSuchFileException e) {
+      return;
+    }
+    deleteTree(old);
   }
 
   /** 並行する取得が書き込み合わないよう一意の名前にする。強制終了で残った 1 日以上前の作業用は、ここで消す。 */
   private static Path partPath(Path parent, String name) throws IOException {
     long cutoff = System.currentTimeMillis() - Duration.ofDays(1).toMillis();
     try (DirectoryStream<Path> stale = Files.newDirectoryStream(parent, name + ".part*")) {
-      for (Path p : stale) if (Files.getLastModifiedTime(p).toMillis() < cutoff) deleteTree(p);
+      for (Path p : stale) {
+        try {
+          if (Files.getLastModifiedTime(p).toMillis() < cutoff) deleteTree(p);
+        } catch (NoSuchFileException e) {
+          // 別のプロセスが先に片付けた
+        }
+      }
     }
     return parent.resolve(name + ".part-" + UUID.randomUUID());  // createTempDirectory は 0700 で作るので使わない
   }
