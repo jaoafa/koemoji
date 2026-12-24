@@ -38,7 +38,17 @@ for name in E2E_KOEMOJI_TOKEN E2E_SPEAKER_TOKEN E2E_GUILD_ID E2E_VOICE_CHANNEL_I
   if [ -z "${!name:-}" ]; then echo "::error::$name is required" >&2; exit 1; fi
 done
 
-export E2E_DATA_DIR="${E2E_DATA_DIR:-$(mktemp -d)}"
+# 自分で作ったデータディレクトリ(キュー DB と音声)は、終了時に消す
+own_data_dir=
+if [ -z "${E2E_DATA_DIR:-}" ]; then own_data_dir=$(mktemp -d); export E2E_DATA_DIR="$own_data_dir"; fi
+remove_data_dir() {
+  [ -n "$own_data_dir" ] || return 0
+  # コンテナが root で作ったファイルは、ホストのユーザーでは消せないので、コンテナから消す
+  if [ -n "$(ls -A "$own_data_dir")" ]; then
+    docker run --rm -v "$own_data_dir:/d" --entrypoint find "${KOEMOJI_IMAGE:-koemoji:e2e}" /d -mindepth 1 -delete
+  fi
+  rmdir "$own_data_dir"
+}
 # 既定は data/models(docs/development.md と同じ)。CI ではここをキャッシュする
 export E2E_MODELS_DIR="${E2E_MODELS_DIR:-$PWD/data/models}"
 mkdir -p "$E2E_MODELS_DIR" e2e/out
@@ -48,8 +58,11 @@ speaker=(java --enable-native-access=ALL-UNNAMED -jar e2e/target/koemoji-e2e.jar
 if [ "${1:-run}" = cleanup ]; then
   "${speaker[@]}" cleanup || true
   "${compose[@]}" down -v || true
+  remove_data_dir
   exit 0
 fi
+
+[ -f e2e/target/koemoji-e2e.jar ] || { echo "::error::e2e/target/koemoji-e2e.jar is missing: run mvn -Pe2e -pl e2e -am package" >&2; exit 1; }
 
 # 成功でも失敗でも、元の終了コードを保ったまま、ログの保存、hs_err の回収、トークンの混入の確認を行う
 finish() {
@@ -69,6 +82,9 @@ finish() {
       break
     fi
   done
+  # 失敗したまま Discord に接続し続けないようにする。コンテナは、調査できるように残す
+  "${compose[@]}" stop -t 30 >/dev/null 2>&1
+  remove_data_dir
   exit "$code"
 }
 trap finish EXIT

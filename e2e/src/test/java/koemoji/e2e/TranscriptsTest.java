@@ -44,6 +44,15 @@ class TranscriptsTest {
     assertEquals(List.of(), t.await(since, Duration.ofMillis(200)));
   }
 
+  @Test void aRetractedPostNoLongerCounts() throws Exception {
+    var t = transcripts();
+    Instant since = Instant.now().minusSeconds(1);
+    t.record(10, CH_A, KOEMOJI, GOOD);
+    t.record(11, CH_B, KOEMOJI, GOOD);
+    t.delete(11);
+    assertEquals(List.of(CH_B), t.await(since, Duration.ofMillis(200)));
+  }
+
   @Test void waitsForThePostToStopChangingBeforeAccepting() throws Exception {
     var t = new Transcripts(Set.of(CH_A), KOEMOJI, Duration.ofMillis(300));
     Instant since = Instant.now().minusSeconds(1);

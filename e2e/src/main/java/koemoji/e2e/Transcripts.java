@@ -13,12 +13,13 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import net.dv8tion.jda.api.entities.Message;
+import net.dv8tion.jda.api.events.message.MessageDeleteEvent;
 import net.dv8tion.jda.api.events.message.MessageReceivedEvent;
 import net.dv8tion.jda.api.events.message.MessageUpdateEvent;
 import net.dv8tion.jda.api.hooks.ListenerAdapter;
 
 /**
- * 文字起こし先チャンネルにある koemoji の投稿の追跡。koemoji は暫定結果を同じメッセージの編集で更新するので、メッセージごとに最新の内容と、最後に届いた時刻(この JVM の時計)を持つ。
+ * 文字起こし先チャンネルにある koemoji の投稿の追跡。koemoji は暫定結果を同じメッセージの編集で更新し、失敗した発話は撤回(削除)するので、残っているメッセージごとに最新の内容と、最後に届いた時刻(この JVM の時計)を持つ。
  */
 final class Transcripts extends ListenerAdapter {
   static final Duration SETTLE = Duration.ofSeconds(5);
@@ -44,6 +45,11 @@ final class Transcripts extends ListenerAdapter {
   @Override public void onMessageReceived(MessageReceivedEvent e) { accept(e.getMessage()); }
 
   @Override public void onMessageUpdate(MessageUpdateEvent e) { accept(e.getMessage()); }
+
+  @Override public void onMessageDelete(MessageDeleteEvent e) { delete(e.getMessageIdLong()); }
+
+  /** 撤回された投稿は、判定の対象から外す。履歴には残す。 */
+  void delete(long messageId) { posts.remove(messageId); }
 
   private void accept(Message m) { record(m.getIdLong(), m.getChannelIdLong(), m.getAuthor().getIdLong(), m.getContentRaw()); }
 

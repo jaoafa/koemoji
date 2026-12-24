@@ -10,6 +10,12 @@ class JudgeTest {
     assertTrue(Judge.passes("今日はとても良い天気ですので、公園へ散歩に行きます。"));
   }
 
+  @Test void theRecordedResultOfEveryEnginePassesWithOneWordToSpare() {
+    // reazon-ja と parakeet-ja の実際の結果から、判定語を 1 つ誤認識した場合
+    assertTrue(Judge.passes("とてもよい天気ですので公園へ歩きに行きます"));
+    assertTrue(Judge.passes("きょうはとてもよい天気ですので公演へ散歩にきます"));
+  }
+
   @Test void atLeastMinMatchesPassAndFewerFail() {
     assertTrue(Judge.passes("今日は天気が良いので公園"));
     assertFalse(Judge.passes("今日は天気が良い"));
