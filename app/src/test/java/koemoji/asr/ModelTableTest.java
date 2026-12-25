@@ -16,7 +16,7 @@ class ModelTableTest {
         "qwen3-asr", "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25",
         "whisper-small", "sherpa-onnx-whisper-small",
         "whisper-turbo", "sherpa-onnx-whisper-turbo",
-        "parakeet-ja", "sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8",
+        "parakeet-ja", "sherpa-onnx-nemo-parakeet-tdt_ctc-0.6b-ja-35000-int8-20261225",
         "dolphin-small", "sherpa-onnx-dolphin-small-ctc-multi-lang-int8-2025-04-02"), SherpaEngine.DIRS);
   }
 
